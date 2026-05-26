@@ -84,10 +84,81 @@ FRONTEND_DIR = Path("frontend")
 ENSEMBLE_DIR = LEGACY_ENSEMBLE_DIR  # legacy path still used by run scripts
 
 METRICS = [
-    "dem_seats", "efficiency_gap", "mean_median",
+    "dem_seats", "competitive_districts", "efficiency_gap", "mean_median",
     "polsby_popper_mean", "polsby_popper_min",
     "majority_minority_districts", "num_cut_edges",
 ]
+
+# Princeton Gerrymandering Project A-grade benchmarks (1 million simulation).
+# Source: FDGA Town Hall presentations, Sept 2024 & Dec 2024.
+# Ranges define the "A-grade" zone: enacted plan should fall within these bounds.
+PRINCETON_BENCHMARKS: dict[str, dict[str, dict]] = {
+    "GA": {
+        "senate": {
+            "dem_seats":             {"min": 25, "max": 27, "total": 56},
+            "rep_seats":             {"min": 29, "max": 31, "total": 56},
+            "competitive_districts": {"min": 2,  "max": 6,  "total": 56},
+        },
+        "house": {
+            "dem_seats":             {"min": 83, "max": 86, "total": 180},
+            "rep_seats":             {"min": 94, "max": 97, "total": 180},
+            "competitive_districts": {"min": 11, "max": 20, "total": 180},
+        },
+        "congress": {
+            "dem_seats":             {"min": 6,  "max": 6,  "total": 14},
+            "rep_seats":             {"min": 8,  "max": 8,  "total": 14},
+            "competitive_districts": {"min": 0,  "max": 2,  "total": 14},
+        },
+    }
+}
+
+
+def _princeton_grade(state: str, chamber: str, enacted: dict) -> dict | None:
+    """Return Princeton benchmark grade for the enacted plan, or None if no benchmarks exist."""
+    benchmarks = PRINCETON_BENCHMARKS.get(state, {}).get(chamber)
+    if not benchmarks:
+        return None
+
+    results = {}
+    in_range_count = 0
+    checked = 0
+
+    for metric, rng in benchmarks.items():
+        val = enacted.get(metric)
+        if val is None:
+            continue
+        in_range = rng["min"] <= val <= rng["max"]
+        results[metric] = {
+            "enacted_value": val,
+            "benchmark_min": rng["min"],
+            "benchmark_max": rng["max"],
+            "total_districts": rng["total"],
+            "in_range": in_range,
+        }
+        checked += 1
+        if in_range:
+            in_range_count += 1
+
+    if checked == 0:
+        return None
+
+    if in_range_count == checked:
+        grade, note = "A", "Enacted plan is within Princeton A-grade benchmark range on all checked metrics."
+    elif in_range_count >= checked - 1:
+        grade, note = "B", "Enacted plan is within Princeton A-grade range on most metrics but not all."
+    elif in_range_count >= 1:
+        grade, note = "C", "Enacted plan is within Princeton A-grade range on some metrics only."
+    else:
+        grade, note = "F", "Enacted plan falls outside Princeton A-grade benchmark range on all checked metrics."
+
+    return {
+        "source": "Princeton Gerrymandering Project (1 million simulation)",
+        "grade": grade,
+        "grade_note": note,
+        "metrics_in_range": in_range_count,
+        "metrics_checked": checked,
+        "detail": results,
+    }
 
 _run_registry: dict = {}
 
@@ -188,7 +259,14 @@ def _enacted_comparison(state: str, chamber: str) -> dict:
             "interpretation":   interp,
             "ensemble_size":    len(df),
         }
-    return {"chamber": chamber, "state": state, "ensemble_size": len(df), "comparison": comparison}
+    princeton = _princeton_grade(state, chamber, enacted)
+    return {
+        "chamber": chamber,
+        "state": state,
+        "ensemble_size": len(df),
+        "comparison": comparison,
+        "princeton_benchmark": princeton,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +472,55 @@ def api_enacted_comparison(state: str, chamber: str):
         return _enacted_comparison(state, chamber)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/api/states/{state}/{chamber}/proportionality")
+def api_proportionality(state: str, chamber: str):
+    """
+    Seat share vs. vote share across all redistricting cycles.
+    Used to plot proportionality over time: does the party that wins more votes
+    also win a proportional share of seats?
+    """
+    state, chamber = state.upper(), chamber.lower()
+    try:
+        cfg = get_state_config(state)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"State '{state}' not found.")
+
+    cycles = cfg.get("cycles", [])
+    data = []
+    for cycle in cycles:
+        year = cycle["year"]
+        try:
+            m = load_cycle_metrics(state, chamber, year)
+            dem_vote = m.get("dem_vote_share", 0)
+            rep_vote = round(1 - dem_vote, 4)
+            data.append({
+                "cycle_year":            year,
+                "election_year":         m.get("election_year"),
+                "dem_seats":             m.get("dem_seats"),
+                "rep_seats":             m.get("rep_seats"),
+                "num_districts":         m.get("num_districts"),
+                "dem_seat_share":        m.get("dem_seat_share"),
+                "rep_seat_share":        m.get("rep_seat_share"),
+                "dem_vote_share":        dem_vote,
+                "rep_vote_share":        rep_vote,
+                # Proportionality gap: positive = R wins more seats than votes warrant
+                "rep_proportionality_gap": round(
+                    m.get("rep_seat_share", 0) - rep_vote, 4
+                ),
+                "contested_districts":   m.get("contested_districts"),
+                "safe_districts":        m.get("safe_districts"),
+                "competitive_districts": m.get("competitive_districts"),
+                "safe_pct":              m.get("safe_pct"),
+            })
+        except FileNotFoundError:
+            pass
+
+    if not data:
+        raise HTTPException(status_code=404, detail="No metrics found for any cycle.")
+
+    return {"state": state, "chamber": chamber, "cycles": data}
 
 
 @app.post("/api/states/{state}/{chamber}/ensemble/run")

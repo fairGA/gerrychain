@@ -193,6 +193,12 @@ def compute_metrics_for_cycle(
     dem_seats = sum(1 for d in districts if d.get("winner") == "D")
     rep_seats = sum(1 for d in districts if d.get("winner") == "R")
     num_districts = len(districts)
+    contested_districts = sum(1 for d in districts if d.get("dem_votes", 0) > 0 and d.get("rep_votes", 0) > 0)
+    safe_districts = sum(1 for d in districts if d.get("margin", 0) > 0.07)
+    competitive_districts = sum(
+        1 for d in districts
+        if d.get("contested") and d.get("margin", 1) <= 0.07
+    )
 
     # Interpretation tier (for display)
     def eg_tier(v):
@@ -223,12 +229,16 @@ def compute_metrics_for_cycle(
         "responsiveness":    resp,
 
         # Seat / vote shares
-        "dem_seats":         dem_seats,
-        "rep_seats":         rep_seats,
-        "dem_seat_share":    round(dem_seats / num_districts, 4) if num_districts else 0,
-        "rep_seat_share":    round(rep_seats / num_districts, 4) if num_districts else 0,
-        "dem_vote_share":    elections.get("dem_vote_share", 0),
-        "rep_vote_share":    round(1 - elections.get("dem_vote_share", 0), 4),
+        "dem_seats":              dem_seats,
+        "rep_seats":              rep_seats,
+        "dem_seat_share":         round(dem_seats / num_districts, 4) if num_districts else 0,
+        "rep_seat_share":         round(rep_seats / num_districts, 4) if num_districts else 0,
+        "dem_vote_share":         elections.get("dem_vote_share", 0),
+        "rep_vote_share":         round(1 - elections.get("dem_vote_share", 0), 4),
+        "contested_districts":    contested_districts,
+        "safe_districts":         safe_districts,
+        "competitive_districts":  competitive_districts,
+        "safe_pct":               round(safe_districts / num_districts * 100, 1) if num_districts else 0,
 
         # Wasted votes
         "total_wasted_dem":  total_wasted_dem,

@@ -89,6 +89,19 @@ def dem_seats(partition: GeographicPartition, cols: dict) -> int:
     )
 
 
+def competitive_districts(partition: GeographicPartition,
+                           low: float = 0.465, high: float = 0.535) -> int:
+    """Count districts where Dem vote share falls in [low, high] — margin ≤7%."""
+    count = 0
+    for d in partition.parts:
+        dv = partition["dem_votes"][d]
+        rv = partition["rep_votes"][d]
+        total = dv + rv
+        if total > 0 and low <= dv / total <= high:
+            count += 1
+    return count
+
+
 def efficiency_gap(partition: GeographicPartition, cols: dict) -> float:
     """
     Efficiency gap = (wasted_dem - wasted_rep) / total_votes.
@@ -269,6 +282,7 @@ def run_ensemble(chamber: str, steps: int, epsilon: float,
         metrics = {
             "step": step,
             "dem_seats": dem_seats(partition, cols),
+            "competitive_districts": competitive_districts(partition),
             "efficiency_gap": efficiency_gap(partition, cols),
             "mean_median": mean_median(partition),
             "num_cut_edges": len(partition["cut_edges"]),

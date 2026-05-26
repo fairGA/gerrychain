@@ -138,6 +138,7 @@ def parse_results(df: pd.DataFrame, chamber: str, state: str) -> pd.DataFrame | 
         total = grp["votes_cast"].sum()
         two_party = dem + rep
         dem_pct = dem / two_party if two_party > 0 else 0.5
+        margin = round(abs(float(dem_pct) - 0.5) * 2, 4)
         records.append({
             "district_id": str(dist_id),
             "dem_votes":   int(dem),
@@ -145,7 +146,9 @@ def parse_results(df: pd.DataFrame, chamber: str, state: str) -> pd.DataFrame | 
             "total_votes": int(total),
             "dem_pct":     round(float(dem_pct), 4),
             "winner":      "D" if dem > rep else "R",
-            "margin":      round(abs(float(dem_pct) - 0.5) * 2, 4),
+            "margin":      margin,
+            "contested":   bool(int(dem) > 0 and int(rep) > 0),
+            "safe":        bool(margin > 0.07),
         })
 
     if not records:
@@ -190,19 +193,27 @@ def build_elections_json(state: str, chamber: str, cycle_year: int) -> bool:
     n_districts = len(df)
     dem_seats = int((df["winner"] == "D").sum())
 
+    contested_n = int((df["dem_votes"] > 0) & (df["rep_votes"] > 0)).sum() if "dem_votes" in df.columns else 0
+    safe_n = int((df["margin"] > 0.07).sum()) if "margin" in df.columns else 0
+    competitive_n = int(((df["margin"] <= 0.07) & (df["dem_votes"] > 0) & (df["rep_votes"] > 0)).sum()) if "margin" in df.columns else 0
+
     data = {
-        "state":           state.upper(),
-        "chamber":         chamber.lower(),
-        "cycle_year":      cycle_year,
-        "election_year":   election_year,
-        "num_districts":   n_districts,
-        "total_votes":     total,
-        "total_dem_votes": total_dem,
-        "total_rep_votes": total_rep,
-        "dem_vote_share":  round(total_dem / two_party_total, 4) if two_party_total else 0.5,
-        "dem_seat_share":  round(dem_seats / n_districts, 4) if n_districts else 0.5,
-        "rep_seat_share":  round((n_districts - dem_seats) / n_districts, 4) if n_districts else 0.5,
-        "districts":       districts,
+        "state":                state.upper(),
+        "chamber":              chamber.lower(),
+        "cycle_year":           cycle_year,
+        "election_year":        election_year,
+        "num_districts":        n_districts,
+        "total_votes":          total,
+        "total_dem_votes":      total_dem,
+        "total_rep_votes":      total_rep,
+        "dem_vote_share":       round(total_dem / two_party_total, 4) if two_party_total else 0.5,
+        "dem_seat_share":       round(dem_seats / n_districts, 4) if n_districts else 0.5,
+        "rep_seat_share":       round((n_districts - dem_seats) / n_districts, 4) if n_districts else 0.5,
+        "contested_districts":  contested_n,
+        "safe_districts":       safe_n,
+        "competitive_districts": competitive_n,
+        "safe_pct":             round(safe_n / n_districts * 100, 1) if n_districts else 0.0,
+        "districts":            districts,
     }
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
