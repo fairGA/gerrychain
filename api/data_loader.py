@@ -30,7 +30,33 @@ from typing import Any
 
 import pandas as pd
 
-# Root data directory (relative to where uvicorn is started, i.e. project root)
+# ---------------------------------------------------------------------------
+# Platform integration — resolve shared data paths via fdp when available.
+# Falls back to the legacy local data/ layout so nothing breaks before migration.
+# ---------------------------------------------------------------------------
+try:
+    from fdp import DataPlatform as _DataPlatform
+    _platform = _DataPlatform(app="fdga_chain")
+
+    def _fdp_path(rel: str) -> Path:
+        """Resolve a path through the active fdp repo (workspace-aware)."""
+        return _platform.resolve(rel)
+
+    def _fdp_exists(rel: str) -> bool:
+        return _platform.exists(rel)
+
+except Exception:
+    # fdp not installed or FDP_ROOT not configured — use local paths
+    _platform = None
+
+    def _fdp_path(rel: str) -> Path:
+        return Path("data") / rel
+
+    def _fdp_exists(rel: str) -> bool:
+        return (Path("data") / rel).exists()
+
+
+# Local data directory (legacy layout — used as fallback)
 DATA_ROOT = Path("data")
 STATES_DIR = DATA_ROOT / "states"
 LEGACY_ENSEMBLE_DIR = DATA_ROOT / "ensembles"
@@ -81,7 +107,7 @@ def get_cycle_dir(state: str, chamber: str, year: int) -> Path:
 def load_ensemble(state: str, chamber: str) -> tuple[pd.DataFrame, dict]:
     """
     Load ensemble parquet + meta for a state/chamber.
-    Checks new layout first, falls back to legacy data/ensembles/ for GA.
+    Checks fdp repo first, then new state layout, then legacy data/ensembles/ for GA.
     Returns (DataFrame, meta_dict). Raises FileNotFoundError if not found.
     Caches result in memory.
     """
@@ -89,24 +115,31 @@ def load_ensemble(state: str, chamber: str) -> tuple[pd.DataFrame, dict]:
     if cache_key in _ensemble_cache:
         return _ensemble_cache[cache_key]
 
-    # New layout
-    chamber_dir = get_chamber_dir(state, chamber)
-    parquet_new = chamber_dir / "ensemble.parquet"
-    meta_new = chamber_dir / "ensemble_meta.json"
-
-    # Legacy layout (GA only)
-    parquet_legacy = LEGACY_ENSEMBLE_DIR / f"{chamber.lower()}_ensemble.parquet"
-    meta_legacy = LEGACY_ENSEMBLE_DIR / f"{chamber.lower()}_meta.json"
-
-    if parquet_new.exists():
-        parquet_path, meta_path = parquet_new, meta_new
-    elif state.upper() == "GA" and parquet_legacy.exists():
-        parquet_path, meta_path = parquet_legacy, meta_legacy
+    # fdp shared repo
+    fdp_rel = f"ensembles/{chamber.lower()}_ensemble.parquet"
+    fdp_meta_rel = f"ensembles/{chamber.lower()}_meta.json"
+    if _fdp_exists(fdp_rel):
+        parquet_path = _fdp_path(fdp_rel)
+        meta_path = _fdp_path(fdp_meta_rel) if _fdp_exists(fdp_meta_rel) else None
     else:
-        raise FileNotFoundError(
-            f"No ensemble data for {state}/{chamber}. "
-            f"Run: uv run python scripts/run_ensemble.py --state {state} --chamber {chamber}"
-        )
+        # New local layout
+        chamber_dir = get_chamber_dir(state, chamber)
+        parquet_new = chamber_dir / "ensemble.parquet"
+        meta_new = chamber_dir / "ensemble_meta.json"
+
+        # Legacy layout (GA only)
+        parquet_legacy = LEGACY_ENSEMBLE_DIR / f"{chamber.lower()}_ensemble.parquet"
+        meta_legacy = LEGACY_ENSEMBLE_DIR / f"{chamber.lower()}_meta.json"
+
+        if parquet_new.exists():
+            parquet_path, meta_path = parquet_new, meta_new
+        elif state.upper() == "GA" and parquet_legacy.exists():
+            parquet_path, meta_path = parquet_legacy, meta_legacy
+        else:
+            raise FileNotFoundError(
+                f"No ensemble data for {state}/{chamber}. "
+                f"Run: uv run python scripts/run_ensemble.py --state {state} --chamber {chamber}"
+            )
 
     df = pd.read_parquet(parquet_path)
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
