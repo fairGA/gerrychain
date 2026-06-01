@@ -1,260 +1,264 @@
 """
-run_ensemble.py — Run a ReCom Markov chain and save per-step metrics to parquet.
+run_ensemble.py — Config-driven GerryChain ReCom ensemble runner.
 
-This is the computationally expensive step. Run offline; results are consumed
-by the API server and the education UI.
+Every parameter comes from a YAML benchmark config (or its defaults).
+Any scalar parameter can be overridden via CLI flag without editing the YAML.
+Only --run-name is mandatory.
 
-Usage:
-    uv run python scripts/run_ensemble.py --chamber house --steps 10000
-    uv run python scripts/run_ensemble.py --chamber senate --steps 5000
-    uv run python scripts/run_ensemble.py --chamber congress --steps 2000
+Usage
+-----
+# Minimal — use the default congress config, give the run a name:
+    uv run python scripts/run_ensemble.py --run-name congress_baseline_v1
 
-Output:
-    data/ensembles/{chamber}_ensemble.parquet  — one row per accepted plan
-    data/ensembles/{chamber}_meta.json         — run metadata (steps, epsilon, cols used)
+# With explicit config file:
+    uv run python scripts/run_ensemble.py \\
+        --run-name congress_test_rev \\
+        --config ../fdp/configs/benchmarks/ga_congress_2026_v1.yml
+
+# Override specific params on top of YAML defaults:
+    uv run python scripts/run_ensemble.py \\
+        --run-name congress_quick_test \\
+        --config ../fdp/configs/benchmarks/ga_congress_2026_v1.yml \\
+        --algorithm reversible_recom \\
+        --n-steps 500 \\
+        --burn-in 0 \\
+        --n-chains 1
+
+# Dry run — print resolved config and exit, no compute:
+    uv run python scripts/run_ensemble.py \\
+        --run-name debug \\
+        --config ../fdp/configs/benchmarks/ga_congress_2026_v1.yml \\
+        --dry-run
+
+Output (written to config.output.dir)
+--------------------------------------
+  {run_name}_plans.parquet    — full VTD→district assignment matrix per draw
+  {run_name}_meta.json        — resolved params + runtime summary
+
+Schema of plans parquet
+-----------------------
+  plan_id   TEXT    — equals --run-name; used as plan_id in ensemble_scores
+  draw      INT32   — 1-indexed draw number (burn-in excluded)
+  geoid     TEXT    — VTD GEOID20 (11-char Census ID)
+  district  INT32   — district number (1-indexed)
+  geo_level TEXT    — vtd | precinct
+  state     TEXT    — GA
+  chamber   TEXT    — congress | senate | house
+
+Supabase catalog
+----------------
+  fdp.ensemble_runs — one row per run; status updated running → completed/failed
+  Requires DATABASE_URL env var.  Pass --no-db to skip catalog writes.
 """
 
+from __future__ import annotations
+
 import argparse
+import datetime
 import json
+import os
+import sys
 import time
 from functools import partial
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from gerrychain import GeographicPartition, Graph, MarkovChain
 from gerrychain.accept import always_accept
-from gerrychain.constraints import contiguous, within_percent_of_ideal_population
+from gerrychain.constraints import within_percent_of_ideal_population
 from gerrychain.proposals import recom, reversible_recom
 from gerrychain.updaters import Tally, cut_edges
 
-ALGO_DESCRIPTIONS = {
-    "recom": {
-        "name": "ReCom (Recombination)",
-        "proposal": "Merge two adjacent districts, re-split via random spanning tree",
-        "accept": "always_accept (Markov chain random walk)",
-        "note": "Fast, widely used in academic studies. Each step is independent.",
-    },
-    "reversible_recom": {
-        "name": "Reversible ReCom",
-        "proposal": "ReCom with Metropolis-Hastings acceptance — rejects some proposals to ensure detailed balance",
-        "accept": "Metropolis-Hastings (reversible Markov chain)",
-        "note": "Statistically rigorous; samples from a known distribution. ~20-30% slower due to rejection.",
-    },
+# ---------------------------------------------------------------------------
+# Path helpers
+# ---------------------------------------------------------------------------
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT  = SCRIPT_DIR.parent.parent           # fgdp/
+FDP_ROOT   = REPO_ROOT / "fdp"
+
+# Default config files per chamber
+DEFAULT_CONFIGS: dict[str, Path] = {
+    "congress": FDP_ROOT / "configs" / "benchmarks" / "ga_congress_2026_v1.yml",
+    "senate":   FDP_ROOT / "configs" / "benchmarks" / "ga_senate_2026_v1.yml",
+    "house":    FDP_ROOT / "configs" / "benchmarks" / "ga_house_2026_v1.yml",
 }
 
-
-# ---------------------------------------------------------------------------
-# Column name map — adjust to match your shapefile
-# ---------------------------------------------------------------------------
-COL_MAP = {
-    "house": {
-        "population": "TOTPOP_H",    # rescaled to match official House district populations
-        "dem_votes":  "DEM_VOTES",   # 2020 Presidential Biden (set by prep_data.py)
-        "rep_votes":  "REP_VOTES",   # 2020 Presidential Trump
-        "black_vap":  "BVAP",        # optional
-        "hisp_vap":   "HVAP",        # optional
-        "district":   "HDIST",
-    },
-    "senate": {
-        "population": "TOTPOP_S",    # rescaled to match official Senate district populations
-        "dem_votes":  "DEM_VOTES",
-        "rep_votes":  "REP_VOTES",
-        "black_vap":  "BVAP",
-        "hisp_vap":   "HVAP",
-        "district":   "SDIST",
-    },
-    "congress": {
-        "population": "TOTPOP_C",    # rescaled to match official Congress district populations
-        "dem_votes":  "DEM_VOTES",
-        "rep_votes":  "REP_VOTES",
-        "black_vap":  "BVAP",
-        "hisp_vap":   "HVAP",
-        "district":   "CDIST",
-    },
-}
-
-GRAPH_DIR = Path("data/graphs")
-ENSEMBLE_DIR = Path("data/ensembles")
+# Canonical district column per chamber in the dual graph
+DISTRICT_COLS = {"house": "HDIST", "senate": "SDIST", "congress": "CDIST"}
 
 
 # ---------------------------------------------------------------------------
-# Metric helpers
+# Lazy BenchmarkConfig import (fdp package in sibling directory)
 # ---------------------------------------------------------------------------
 
-def dem_seats(partition: GeographicPartition, cols: dict) -> int:
-    """Count districts where Democrats won."""
-    return sum(
-        1 for d in partition.parts
-        if partition["dem_votes"][d] > partition["rep_votes"][d]
-    )
+def _load_benchmark_config():
+    try:
+        from fdp.benchmark_config import BenchmarkConfig
+        return BenchmarkConfig
+    except ImportError:
+        if str(FDP_ROOT) not in sys.path:
+            sys.path.insert(0, str(FDP_ROOT))
+        from fdp.benchmark_config import BenchmarkConfig
+        return BenchmarkConfig
 
 
-def competitive_districts(partition: GeographicPartition,
-                           low: float = 0.465, high: float = 0.535) -> int:
-    """Count districts where Dem vote share falls in [low, high] — margin ≤7%."""
-    count = 0
-    for d in partition.parts:
-        dv = partition["dem_votes"][d]
-        rv = partition["rep_votes"][d]
-        total = dv + rv
-        if total > 0 and low <= dv / total <= high:
-            count += 1
-    return count
+# ---------------------------------------------------------------------------
+# Catalog writes (Supabase)
+# ---------------------------------------------------------------------------
+
+def _db_url() -> str | None:
+    return os.environ.get("DATABASE_URL")
 
 
-def efficiency_gap(partition: GeographicPartition, cols: dict) -> float:
+def catalog_write_start(run_name: str, benchmark_id: str, params: dict) -> None:
+    """Insert/upsert a 'running' row into fdp.ensemble_runs."""
+    url = _db_url()
+    if not url:
+        print("  [catalog] DATABASE_URL not set — skipping catalog write")
+        return
+    try:
+        import psycopg
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("SET SESSION default_transaction_read_only = off")
+            conn.execute(
+                """
+                INSERT INTO fdp.ensemble_runs
+                    (run_name, benchmark_id, status, started_at, params, loaded_by)
+                VALUES (%s, %s, 'running', NOW(), %s, 'run_ensemble.py')
+                ON CONFLICT (run_name) DO UPDATE SET
+                    benchmark_id  = EXCLUDED.benchmark_id,
+                    status        = 'running',
+                    started_at    = NOW(),
+                    params        = EXCLUDED.params,
+                    error_message = NULL,
+                    updated_at    = NOW()
+                """,
+                (run_name, benchmark_id, json.dumps(params)),
+            )
+        print(f"  [catalog] '{run_name}' registered (status=running)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [catalog] WARNING: could not write start record — {exc}")
+
+
+def catalog_write_end(
+    run_name: str,
+    *,
+    status: str,
+    n_draws: int | None = None,
+    n_vtds: int | None = None,
+    n_chains_run: int | None = None,
+    runtime_seconds: float | None = None,
+    plans_file: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """Update the catalog row on completion or failure."""
+    url = _db_url()
+    if not url:
+        return
+    try:
+        import psycopg
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("SET SESSION default_transaction_read_only = off")
+            conn.execute(
+                """
+                UPDATE fdp.ensemble_runs SET
+                    status           = %s,
+                    completed_at     = NOW(),
+                    n_draws          = %s,
+                    n_vtds           = %s,
+                    n_chains_run     = %s,
+                    runtime_seconds  = %s,
+                    plans_file       = %s,
+                    error_message    = %s,
+                    updated_at       = NOW()
+                WHERE run_name = %s
+                """,
+                (
+                    status,
+                    n_draws,
+                    n_vtds,
+                    n_chains_run,
+                    round(runtime_seconds, 1) if runtime_seconds is not None else None,
+                    plans_file,
+                    error_message,
+                    run_name,
+                ),
+            )
+        print(f"  [catalog] '{run_name}' → status={status}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [catalog] WARNING: could not write end record — {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Single MCMC chain
+# ---------------------------------------------------------------------------
+
+def run_chain(
+    graph: Graph,
+    pop_column: str,
+    district_col: str,
+    n_steps: int,
+    burn_in: int,
+    epsilon: float,
+    algo: str,
+    seed: int | None,
+) -> tuple[np.ndarray, list]:
     """
-    Efficiency gap = (wasted_dem - wasted_rep) / total_votes.
-    Positive → Republican advantage; negative → Democratic advantage.
+    Run one MCMC chain.
+
+    Returns
+    -------
+    plan_matrix : np.ndarray  (n_usable_draws, n_nodes)  dtype int16
+    node_order  : list of graph node IDs (column order for plan_matrix)
     """
-    total_dem = sum(partition["dem_votes"].values())
-    total_rep = sum(partition["rep_votes"].values())
-    total_votes = total_dem + total_rep
-    if total_votes == 0:
-        return 0.0
+    if seed is not None:
+        import random
+        random.seed(seed)
+        np.random.seed(seed)
 
-    wasted_dem = wasted_rep = 0
-    for d in partition.parts:
-        d_votes = partition["dem_votes"][d]
-        r_votes = partition["rep_votes"][d]
-        total_d = d_votes + r_votes
-        threshold = total_d / 2 + 1
-
-        if d_votes > r_votes:          # Dem win
-            wasted_dem += d_votes - threshold  # excess
-            wasted_rep += r_votes              # all losing votes
-        else:                          # Rep win
-            wasted_rep += r_votes - threshold
-            wasted_dem += d_votes
-
-    return (wasted_dem - wasted_rep) / total_votes
-
-
-def mean_median(partition: GeographicPartition) -> float:
-    """
-    Mean-median difference for Democratic vote share.
-    Positive → Democratic advantage; negative → Republican advantage.
-    """
-    shares = []
-    for d in partition.parts:
-        total = partition["dem_votes"][d] + partition["rep_votes"][d]
-        if total > 0:
-            shares.append(partition["dem_votes"][d] / total)
-
-    if not shares:
-        return 0.0
-    import statistics
-    return statistics.mean(shares) - statistics.median(shares)
-
-
-def polsby_popper_scores(partition: GeographicPartition) -> dict:
-    """Return Polsby-Popper compactness per district (requires GeographicPartition)."""
-    import math
-    scores = {}
-    for d in partition.parts:
-        area = partition["area"].get(d, 0)
-        perim = partition["perimeter"].get(d, 0)
-        scores[d] = (4 * math.pi * area / perim ** 2) if perim > 0 else 0.0
-    return scores
-
-
-def majority_minority_count(partition: GeographicPartition, cols: dict,
-                             threshold: float = 0.50) -> int:
-    """Count districts where Black or Hispanic VAP exceeds threshold."""
-    if "black_vap" not in partition.updaters:
-        return -1   # data not available
-    count = 0
-    for d in partition.parts:
-        pop = partition["population"][d]
-        if pop == 0:
-            continue
-        bvap = partition["black_vap"].get(d, 0)
-        hvap = partition["hisp_vap"].get(d, 0)
-        if (bvap + hvap) / pop >= threshold:
-            count += 1
-    return count
-
-
-# ---------------------------------------------------------------------------
-# Main ensemble runner
-# ---------------------------------------------------------------------------
-
-def build_updaters(cols: dict, has_geo: bool) -> dict:
     updaters = {
-        "population":  Tally(cols["population"], alias="population"),
-        "dem_votes":   Tally(cols["dem_votes"],  alias="dem_votes"),
-        "rep_votes":   Tally(cols["rep_votes"],  alias="rep_votes"),
-        "cut_edges":   cut_edges,
+        "population": Tally(pop_column, alias="population"),
+        "cut_edges":  cut_edges,
     }
-    if cols.get("black_vap"):
-        updaters["black_vap"] = Tally(cols["black_vap"], alias="black_vap")
-    if cols.get("hisp_vap"):
-        updaters["hisp_vap"] = Tally(cols["hisp_vap"], alias="hisp_vap")
-    return updaters
 
+    initial      = GeographicPartition(graph, district_col, updaters=updaters)
+    n_districts  = len(initial.parts)
+    total_pop    = sum(initial["population"].values())
+    ideal_pop    = total_pop / n_districts
+    print(f"  {n_districts} districts | ideal pop {ideal_pop:,.0f} | ε={epsilon*100:.1f}%")
 
-def run_ensemble(chamber: str, steps: int, epsilon: float,
-                 burn_in: int = 0, seed: int | None = None,
-                 algo: str = "recom") -> None:
-    cols = COL_MAP[chamber]
-    graph_path = GRAPH_DIR / f"ga_{chamber}.json"
-
-    if not graph_path.exists():
-        raise FileNotFoundError(
-            f"Graph not found: {graph_path}\n"
-            f"Run: uv run python scripts/build_graph.py --chamber {chamber}"
-        )
-
-    print(f"Loading graph from {graph_path}…")
-    graph = Graph.from_json(str(graph_path))
-    print(f"  {graph.number_of_nodes()} nodes")
-
-    updaters = build_updaters(cols, has_geo=True)
-
-    print("Building initial partition (enacted plan)…")
-    initial = GeographicPartition(graph, cols["district"], updaters=updaters)
-    num_districts = len(initial.parts)
-    total_pop = sum(initial["population"].values())
-    ideal_pop = total_pop / num_districts
-    print(f"  {num_districts} districts, ideal population {ideal_pop:,.0f}")
-
-    algo_fn = reversible_recom if algo == "reversible_recom" else recom
+    algo_fn  = reversible_recom if algo == "reversible_recom" else recom
     proposal = partial(
         algo_fn,
-        pop_col=cols["population"],
-        pop_target=ideal_pop,
-        epsilon=epsilon,
-        node_repeats=2,
+        pop_col      = pop_column,
+        pop_target   = ideal_pop,
+        epsilon      = epsilon,
+        node_repeats = 2,
     )
-
-    pop_constraint = within_percent_of_ideal_population(initial, epsilon)
-    # ReCom proposals are inherently contiguous (spanning tree algorithm guarantees it),
-    # so contiguous is redundant here. Removing it avoids false failures on the initial
-    # enacted plan where precinct-level boundary approximations can create apparent
-    # non-contiguity in a few districts.
-    constraints = [pop_constraint]
 
     chain = MarkovChain(
-        proposal=proposal,
-        constraints=constraints,
-        accept=always_accept,
-        initial_state=initial,
-        total_steps=steps,
+        proposal      = proposal,
+        constraints   = [within_percent_of_ideal_population(initial, epsilon)],
+        accept        = always_accept,
+        initial_state = initial,
+        total_steps   = n_steps,
     )
 
-    records = []
-    enacted_metrics = None
-    start = time.time()
+    node_order  = list(graph.nodes())
+    n_nodes     = len(node_order)
+    node_index  = {n: i for i, n in enumerate(node_order)}
+    n_usable    = max(n_steps - burn_in, 0)
+    plan_matrix = np.zeros((n_usable, n_nodes), dtype=np.int16)
+    draw_idx    = 0
+    start       = time.time()
 
-    # Stability tracking: for each precinct node, count how many steps it stays
-    # in the same district as the enacted plan. Yields a heatmap showing which
-    # precincts are "locked" vs. which are contested boundary areas.
-    enacted_assignment = dict(initial.assignment)
-    stability_counts = {node: 0 for node in graph.nodes()}
-
-    # Iterator wrapper: skip proposals that fail the spanning-tree bipartition.
-    def safe_chain(chain):
-        it = iter(chain)
+    def _safe(c):
+        it = iter(c)
         while True:
             try:
                 yield next(it)
@@ -266,131 +270,346 @@ def run_ensemble(chamber: str, steps: int, epsilon: float,
             except StopIteration:
                 return
 
-    print(f"Running {steps} steps (burn-in: {burn_in})…")
-    collected = 0
-    for step, partition in enumerate(safe_chain(chain)):
-        # Stability: count nodes still in same district as enacted plan
-        for node in graph.nodes():
-            if partition.assignment[node] == enacted_assignment[node]:
-                stability_counts[node] += 1
+    print(f"  Running {n_steps:,} steps (burn_in={burn_in:,})…")
+    for step, partition in enumerate(_safe(chain)):
         if step % 500 == 0:
             elapsed = time.time() - start
-            rate = (step + 1) / elapsed if elapsed > 0 else 0
-            eta = (steps - step) / rate if rate > 0 else 0
-            print(f"  step {step:,}/{steps:,}  ({rate:.1f} steps/s, ~{eta/60:.1f} min remaining)")
+            rate    = (step + 1) / elapsed if elapsed > 0 else 0
+            eta     = (n_steps - step) / rate if rate > 0 else 0
+            print(f"    step {step:>6,}/{n_steps:,}  {rate:.1f} steps/s  ~{eta/60:.1f} min remaining")
 
-        metrics = {
-            "step": step,
-            "dem_seats": dem_seats(partition, cols),
-            "competitive_districts": competitive_districts(partition),
-            "efficiency_gap": efficiency_gap(partition, cols),
-            "mean_median": mean_median(partition),
-            "num_cut_edges": len(partition["cut_edges"]),
-        }
+        if step < burn_in:
+            continue
 
-        # Compactness (mean Polsby-Popper across districts)
-        try:
-            pp = polsby_popper_scores(partition)
-            metrics["polsby_popper_mean"] = sum(pp.values()) / len(pp) if pp else 0.0
-            metrics["polsby_popper_min"] = min(pp.values()) if pp else 0.0
-        except Exception:
-            pass
+        assignment = partition.assignment
+        for node in node_order:
+            plan_matrix[draw_idx, node_index[node]] = assignment[node]
+        draw_idx += 1
 
-        # Minority representation
-        mm = majority_minority_count(partition, cols)
-        if mm >= 0:
-            metrics["majority_minority_districts"] = mm
+    runtime = time.time() - start
+    print(f"  Chain done: {draw_idx:,} draws in {runtime/60:.1f} min")
+    return plan_matrix[:draw_idx], node_order
 
-        # Save enacted plan metrics separately (step 0 = initial state)
-        if step == 0:
-            enacted_metrics = metrics.copy()
 
-        if step >= burn_in:
-            records.append(metrics)
+# ---------------------------------------------------------------------------
+# Save plan assignments parquet
+# ---------------------------------------------------------------------------
 
-    ENSEMBLE_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = ENSEMBLE_DIR / f"{chamber}_ensemble.parquet"
-    df = pd.DataFrame(records)
-    df.to_parquet(out_path, index=False)
-    print(f"\nEnsemble saved: {out_path}  ({len(df)} plans)")
+def save_assignments(
+    plan_matrix: np.ndarray,
+    node_order: list,
+    geoid_map: dict,
+    run_name: str,
+    chamber: str,
+    state: str,
+    geo_level: str,
+    out_path: Path,
+) -> None:
+    """
+    Write the assignment matrix in ALARM-compatible format.
+    Schema: plan_id, draw, geoid, district, geo_level, state, chamber
+    """
+    n_draws, n_nodes = plan_matrix.shape
+    print(f"  Saving {n_draws:,} draws × {n_nodes:,} VTDs → {out_path.name}")
 
-    # Save stability scores: node_id → fraction of steps in same district as enacted
-    total_steps = max(step + 1, 1)
-    stability = {str(k): round(v / total_steps, 4) for k, v in stability_counts.items()}
-    stability_path = ENSEMBLE_DIR / f"{chamber}_stability.json"
-    with open(stability_path, "w") as f:
-        json.dump(stability, f)
-    print(f"Stability map saved: {stability_path}")
+    geoids = np.array([geoid_map.get(n, str(n)) for n in node_order])
 
-    runtime = round(time.time() - start, 1)
+    draws_col    = np.repeat(np.arange(1, n_draws + 1, dtype=np.int32), n_nodes)
+    geoids_col   = np.tile(geoids, n_draws)
+    district_col = plan_matrix.flatten().astype(np.int32)
+    total_rows   = len(draws_col)
 
-    # Save run metadata
-    import datetime
-    meta = {
-        "chamber": chamber,
-        "steps": steps,
-        "burn_in": burn_in,
-        "epsilon": epsilon,
-        "num_districts": num_districts,
-        "total_population": int(total_pop),
-        "ideal_population": float(ideal_pop),
-        "enacted_metrics": enacted_metrics,
-        "columns_used": cols,
-        "runtime_seconds": runtime,
-        "ran_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "data_sources": {
-            "precincts": "RDH Georgia 2020 General Election Statewide Precincts (ga_gen_20_st_prec)",
-            "population": "2020 Census PL 94-171 Block-level (ga_pl2020_p1_b, ga_pl2020_p4_b)",
-            "districts": {
-                "house":    "Georgia 2023 Enacted House Districts (House-2023 shape)",
-                "senate":   "Georgia 2023 Enacted Senate Districts (Senate-2023 shape file)",
-                "congress": "Georgia 2023 Enacted Congressional Districts (Congress-2023 shape)",
-            }.get(chamber, ""),
-            "election": "2020 US Presidential Election results (Biden/Trump)",
-        },
-        "algorithm": {
-            "key": algo,
-            **ALGO_DESCRIPTIONS.get(algo, {}),
-            "constraints": [f"Population within ±{epsilon*100:.0f}% of ideal ({ideal_pop:,.0f})"],
-        },
-    }
-    meta_path = ENSEMBLE_DIR / f"{chamber}_meta.json"
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
-    print(f"Metadata saved: {meta_path}")
+    table = pa.table({
+        "plan_id":   pa.array([run_name]  * total_rows, type=pa.string()),
+        "draw":      pa.array(draws_col,               type=pa.int32()),
+        "geoid":     pa.array(geoids_col,              type=pa.string()),
+        "district":  pa.array(district_col,            type=pa.int32()),
+        "geo_level": pa.array([geo_level] * total_rows, type=pa.string()),
+        "state":     pa.array([state]     * total_rows, type=pa.string()),
+        "chamber":   pa.array([chamber]   * total_rows, type=pa.string()),
+    })
 
-    # Quick summary
-    print(f"\n=== Enacted plan vs. ensemble ({chamber}) ===")
-    if enacted_metrics:
-        for key in ["dem_seats", "efficiency_gap", "mean_median"]:
-            val = enacted_metrics.get(key)
-            ens_vals = df[key] if key in df.columns else None
-            if val is not None and ens_vals is not None:
-                pct = (ens_vals <= val).mean() * 100
-                print(f"  {key}: enacted={val:.4f}  ensemble_pctile={pct:.1f}%")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, str(out_path), compression="zstd")
+    size_mb = out_path.stat().st_size / 1_048_576
+    print(f"  Written: {out_path.name}  ({size_mb:.1f} MB,  {total_rows:,} rows)")
 
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run GerryChain ReCom ensemble")
-    parser.add_argument("--chamber", required=True, choices=["house", "senate", "congress"])
-    parser.add_argument("--steps",   type=int,   default=10_000)
-    parser.add_argument("--epsilon", type=float, default=0.07,
-                        help="Population deviation tolerance (default 0.07 = ±7%%, legal max ~10%%)")
-    parser.add_argument("--burn-in", type=int,   default=0,
-                        help="Steps to discard at start of chain")
-    parser.add_argument("--seed",    type=int,   default=None)
-    parser.add_argument("--algo",    default="recom", choices=list(ALGO_DESCRIPTIONS.keys()),
-                        help="Proposal algorithm (default: recom)")
+    parser = argparse.ArgumentParser(
+        description="Run a GerryChain ReCom ensemble benchmark.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Parameters not provided on the CLI default to the YAML config values.
+Only --run-name is required.
+
+Examples
+--------
+  # Quick 200-step test using the default congress config:
+  uv run python scripts/run_ensemble.py \\
+      --run-name congress_quick --n-steps 200
+
+  # Full run, explicit config, reversible algorithm:
+  uv run python scripts/run_ensemble.py \\
+      --run-name congress_v1_rev \\
+      --config ../fdp/configs/benchmarks/ga_congress_2026_v1.yml \\
+      --algorithm reversible_recom
+
+  # Dry run — print resolved config, no chain:
+  uv run python scripts/run_ensemble.py --run-name debug --dry-run
+""",
+    )
+
+    # Mandatory
+    parser.add_argument(
+        "--run-name", required=True,
+        help="Unique run identifier.  Becomes plan_id in ensemble_scores and the catalog PK.",
+    )
+
+    # Config
+    parser.add_argument("--config", default=None,
+        help="Path to YAML benchmark config.  Defaults to the standard config for --chamber.")
+    parser.add_argument("--chamber", choices=["congress", "senate", "house"], default=None,
+        help="Chamber (used to find default config when --config is omitted).")
+
+    # MCMC overrides
+    parser.add_argument("--algorithm", choices=["recom", "reversible_recom"], default=None,
+        help="recom (fast) or reversible_recom (statistically rigorous).")
+    parser.add_argument("--n-steps",    type=int,   default=None, dest="n_steps",
+        help="Total MCMC steps per chain (burn-in included).")
+    parser.add_argument("--burn-in",    type=int,   default=None, dest="burn_in",
+        help="Steps to discard at chain start.")
+    parser.add_argument("--n-chains",   type=int,   default=None, dest="n_chains",
+        help="Number of independent chains.")
+    parser.add_argument("--pop-epsilon", type=float, default=None, dest="pop_epsilon",
+        help="Population tolerance, e.g. 0.01 = ±1%%.")
+    parser.add_argument("--random-seed", type=int,  default=None, dest="random_seed",
+        help="Integer seed for reproducibility.  Omit for random.")
+
+    # Geography / output overrides
+    parser.add_argument("--graph-file",  default=None, dest="graph_file",
+        help="Override geography.graph_file.")
+    parser.add_argument("--output-dir",  default=None, dest="output_dir",
+        help="Override output.dir.")
+
+    # Behaviour flags
+    parser.add_argument("--dry-run", action="store_true", default=False,
+        help="Print resolved config and exit.  No chain, no catalog write.")
+    parser.add_argument("--no-db", action="store_true", default=False,
+        help="Skip Supabase catalog writes (local testing).")
+
     args = parser.parse_args()
 
-    run_ensemble(
-        chamber=args.chamber,
-        steps=args.steps,
-        epsilon=args.epsilon,
-        burn_in=args.burn_in,
-        seed=args.seed,
-        algo=args.algo,
+    # ── Load config ──────────────────────────────────────────────────────────
+    BenchmarkConfig = _load_benchmark_config()
+
+    if args.config:
+        config_path = Path(args.config)
+    elif args.chamber:
+        config_path = DEFAULT_CONFIGS[args.chamber]
+    else:
+        config_path = DEFAULT_CONFIGS["congress"]
+        print(f"INFO: no --config or --chamber given; using default: {config_path}")
+
+    if not config_path.exists():
+        print(f"ERROR: config not found: {config_path}")
+        sys.exit(1)
+
+    print(f"\nLoading config: {config_path}")
+    cfg = BenchmarkConfig.from_yaml(config_path)
+
+    # Apply non-None CLI overrides on top of YAML
+    overrides = {k: v for k, v in {
+        "algorithm":   args.algorithm,
+        "n_steps":     args.n_steps,
+        "burn_in":     args.burn_in,
+        "n_chains":    args.n_chains,
+        "pop_epsilon": args.pop_epsilon,
+        "random_seed": args.random_seed,
+        "graph_file":  args.graph_file,
+        "output_dir":  args.output_dir,
+    }.items() if v is not None}
+
+    if overrides:
+        print(f"  Overrides applied: {overrides}")
+        cfg = cfg.apply_overrides(overrides)
+
+    # ── Effective values ─────────────────────────────────────────────────────
+    epsilon    = cfg.mcmc.effective_epsilon(cfg.chamber)
+    graph_path = cfg.graph_path()
+    out_dir    = cfg.output_dir()
+    plans_path = out_dir / f"{args.run_name}_plans.parquet"
+    meta_path  = out_dir / f"{args.run_name}_meta.json"
+    params     = cfg.to_params_dict()
+    params["run_name"] = args.run_name
+
+    # ── Dry run ──────────────────────────────────────────────────────────────
+    if args.dry_run:
+        print("\n" + "=" * 68)
+        print("DRY RUN — resolved config (nothing will execute)")
+        print("=" * 68)
+        print(cfg.summary())
+        print(f"\n  run_name  : {args.run_name}")
+        print(f"  config    : {config_path}")
+        print(f"  graph     : {graph_path}")
+        print(f"  algorithm : {cfg.mcmc.algorithm}")
+        print(f"  steps     : {cfg.mcmc.n_steps:,}  burn_in={cfg.mcmc.burn_in:,}")
+        print(f"  chains    : {cfg.mcmc.n_chains}")
+        print(f"  epsilon   : ±{epsilon*100:.2f}%")
+        print(f"  seed      : {cfg.mcmc.random_seed}")
+        print(f"  elections : {[e.label for e in cfg.elections]}")
+        print(f"  output    : {plans_path}")
+        print("\nFull params:")
+        print(json.dumps(params, indent=2, default=str))
+        return
+
+    # ── Validate graph ────────────────────────────────────────────────────────
+    if graph_path is None or not graph_path.exists():
+        print(f"ERROR: graph not found: {graph_path}")
+        print(f"  Build it: uv run python scripts/build_graph.py --chamber {cfg.chamber.name}")
+        sys.exit(1)
+
+    # ── Print header ──────────────────────────────────────────────────────────
+    print("\n" + "=" * 68)
+    print(f"ENSEMBLE RUN: {args.run_name}")
+    print("=" * 68)
+    print(f"  Chamber   : {cfg.chamber.name}  ({cfg.chamber.n_districts}D)")
+    print(f"  Algorithm : {cfg.mcmc.algorithm}")
+    print(f"  Steps     : {cfg.mcmc.n_steps:,}  burn_in={cfg.mcmc.burn_in:,}  chains={cfg.mcmc.n_chains}")
+    print(f"  Epsilon   : ±{epsilon*100:.2f}%    seed: {cfg.mcmc.random_seed}")
+    print(f"  Output    : {out_dir}")
+    print()
+
+    # ── Load graph ────────────────────────────────────────────────────────────
+    print(f"Loading graph from {graph_path}…")
+    graph   = Graph.from_json(str(graph_path))
+    n_nodes = graph.number_of_nodes()
+    print(f"  {n_nodes:,} nodes")
+
+    # Build GEOID map
+    sample_attrs = graph.nodes[next(iter(graph.nodes()))]
+    geoid_attr   = next(
+        (a for a in ["GEOID20", "GEOID", "geoid", "GEOID10"] if a in sample_attrs),
+        None,
     )
+    if geoid_attr:
+        geoid_map = {n: str(graph.nodes[n][geoid_attr]) for n in graph.nodes()}
+    else:
+        print("  WARNING: no GEOID attribute in graph — using node IDs as geoids")
+        geoid_map = {n: str(n) for n in graph.nodes()}
+
+    # Resolve district column
+    dist_col = DISTRICT_COLS.get(cfg.chamber.name, "CDIST")
+    if dist_col not in sample_attrs:
+        fallbacks = [k for k in sample_attrs
+                     if cfg.chamber.name[:3].upper() in k.upper() and "DIST" in k.upper()]
+        if not fallbacks:
+            print(f"ERROR: district column '{dist_col}' not found in graph.")
+            print(f"  Available attributes: {list(sample_attrs.keys())}")
+            sys.exit(1)
+        dist_col = fallbacks[0]
+        print(f"  Using district column: {dist_col}")
+
+    # ── Catalog start ─────────────────────────────────────────────────────────
+    if not args.no_db:
+        catalog_write_start(args.run_name, cfg.benchmark_id, params)
+
+    # ── Run chains ────────────────────────────────────────────────────────────
+    all_matrices: list[np.ndarray] = []
+    total_start = time.time()
+    node_order_final: list = []
+
+    try:
+        for chain_idx in range(cfg.mcmc.n_chains):
+            seed_i = (
+                cfg.mcmc.random_seed + chain_idx
+                if cfg.mcmc.random_seed is not None else None
+            )
+            if cfg.mcmc.n_chains > 1:
+                print(f"\n── Chain {chain_idx + 1}/{cfg.mcmc.n_chains} ──")
+
+            mat, node_order_final = run_chain(
+                graph        = graph,
+                pop_column   = cfg.chamber.pop_column,
+                district_col = dist_col,
+                n_steps      = cfg.mcmc.n_steps,
+                burn_in      = cfg.mcmc.burn_in,
+                epsilon      = epsilon,
+                algo         = cfg.mcmc.algorithm,
+                seed         = seed_i,
+            )
+            all_matrices.append(mat)
+
+        combined    = np.concatenate(all_matrices, axis=0)
+        total_draws = combined.shape[0]
+        runtime     = time.time() - total_start
+        print(f"\nAll chains complete: {total_draws:,} draws  in {runtime/60:.1f} min")
+
+        # ── Save assignments ──────────────────────────────────────────────────
+        save_assignments(
+            plan_matrix = combined,
+            node_order  = node_order_final,
+            geoid_map   = geoid_map,
+            run_name    = args.run_name,
+            chamber     = cfg.chamber.name,
+            state       = cfg.geography.state,
+            geo_level   = cfg.geography.geo_level,
+            out_path    = plans_path,
+        )
+
+        # ── Save meta JSON ────────────────────────────────────────────────────
+        meta = {
+            **params,
+            "ran_at":          datetime.datetime.now().isoformat(timespec="seconds"),
+            "runtime_seconds": round(runtime, 1),
+            "n_draws":         total_draws,
+            "n_vtds":          n_nodes,
+            "n_chains_run":    cfg.mcmc.n_chains,
+            "plans_file":      str(plans_path),
+        }
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with open(meta_path, "w") as f:
+            json.dump(meta, f, indent=2, default=str)
+        print(f"Metadata  : {meta_path}")
+
+        # ── Summary ───────────────────────────────────────────────────────────
+        print(f"\n{'='*68}")
+        print(f"COMPLETE: {args.run_name}")
+        print(f"  {total_draws:,} draws | {n_nodes:,} VTDs | {runtime/60:.1f} min")
+        print(f"  Plans : {plans_path}")
+        print(f"\nScore this run:")
+        print(f"  uv run python fdp/scripts/score_ensemble_plans.py \\")
+        print(f"      --run-name {args.run_name} \\")
+        print(f"      --config {config_path}")
+        print(f"{'='*68}")
+
+        # ── Catalog end ───────────────────────────────────────────────────────
+        if not args.no_db:
+            catalog_write_end(
+                args.run_name,
+                status          = "completed",
+                n_draws         = total_draws,
+                n_vtds          = n_nodes,
+                n_chains_run    = cfg.mcmc.n_chains,
+                runtime_seconds = runtime,
+                plans_file      = str(plans_path),
+            )
+
+    except Exception as exc:
+        runtime = time.time() - total_start
+        print(f"\nERROR after {runtime/60:.1f} min: {exc}")
+        if not args.no_db:
+            catalog_write_end(
+                args.run_name,
+                status          = "failed",
+                runtime_seconds = runtime,
+                error_message   = str(exc),
+            )
+        raise
 
 
 if __name__ == "__main__":
