@@ -336,6 +336,84 @@ def save_assignments(
 
 
 # ---------------------------------------------------------------------------
+# Modal dispatch helper
+# ---------------------------------------------------------------------------
+
+def _run_on_modal(
+    run_name:   str,
+    params:     dict,
+    config_path: Path,
+    async_mode: bool = False,
+) -> None:
+    """
+    Dispatch a run to Modal.
+
+    blocking   (async_mode=False): calls .remote() — waits until the run
+               completes and prints the result summary.
+    async mode (async_mode=True):  calls .spawn() — submits and returns
+               immediately; status tracked via fdp.ensemble_runs in Supabase.
+
+    Requires:
+      - modal installed: pip install modal
+      - authenticated:   modal setup
+      - app deployed:    modal deploy modal_app.py
+      - secrets created: see modal_app.py header for setup instructions
+    """
+    try:
+        import modal
+    except ImportError:
+        print("ERROR: modal is not installed.")
+        print("  Install it: pip install modal")
+        print("  Then authenticate: modal setup")
+        sys.exit(1)
+
+    print(f"\nDispatching to Modal  ({'async' if async_mode else 'blocking'})…")
+    print(f"  run_name   : {run_name}")
+    print(f"  benchmark  : {params.get('benchmark_id')}")
+    print(f"  chamber    : {params.get('chamber', {}).get('name')}")
+    print(f"  steps      : {params.get('mcmc', {}).get('n_steps'):,}")
+    print(f"  chains     : {params.get('mcmc', {}).get('n_chains')}")
+    print()
+
+    try:
+        fn = modal.Function.lookup("fdga-chain", "run_ensemble_on_modal")
+    except modal.exception.NotFoundError:
+        print("ERROR: Modal app 'fdga-chain' not found or not deployed.")
+        print("  Deploy it first: modal deploy modal_app.py")
+        sys.exit(1)
+
+    if async_mode:
+        call = fn.spawn(run_name, params)
+        print(f"Run submitted to Modal (async).")
+        print(f"  Call ID : {call.object_id}")
+        print(f"\nTrack status:")
+        print(f"  modal run modal_app.py::list_runs")
+        print(f"  — or —")
+        print(f"  SELECT status, n_draws, runtime_minutes")
+        print(f"  FROM fdp.v_ensemble_runs WHERE run_name = '{run_name}';")
+    else:
+        print("Waiting for Modal run to complete…  (Ctrl-C to detach; run continues on Modal)\n")
+        try:
+            result = fn.remote(run_name, params)
+            print(f"\nModal run complete:")
+            print(f"  status          : {result.get('status')}")
+            print(f"  draws           : {result.get('n_draws'):,}")
+            print(f"  runtime         : {result.get('runtime_minutes')} min")
+            print(f"  plans file      : {result.get('plans_file')}")
+            print(f"  size            : {result.get('size_mb')} MB")
+            print(f"\nNext step — score the plans:")
+            print(f"  # Download plans from Modal volume first:")
+            print(f"  modal volume get fdga-chain-data /ensemble/{run_name}_plans.parquet .")
+            print(f"  # Then score:")
+            print(f"  uv run python fdp/scripts/score_ensemble_plans.py \\")
+            print(f"      --run-name {run_name} \\")
+            print(f"      --config {config_path}")
+        except KeyboardInterrupt:
+            print("\nDetached from Modal run (it continues running in the background).")
+            print(f"  Check status: modal run modal_app.py::list_runs")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -402,6 +480,20 @@ Examples
     parser.add_argument("--no-db", action="store_true", default=False,
         help="Skip Supabase catalog writes (local testing).")
 
+    # Modal flags
+    parser.add_argument("--modal", action="store_true", default=False,
+        help=(
+            "Run on Modal instead of locally.  Blocks until the run completes "
+            "and prints a summary.  Requires 'modal' to be installed and authenticated."
+        ))
+    parser.add_argument("--modal-async", action="store_true", default=False,
+        dest="modal_async",
+        help=(
+            "Fire-and-forget: submit to Modal and return immediately.  "
+            "Check status via: modal run modal_app.py::list_runs  "
+            "or query fdp.ensemble_runs in Supabase."
+        ))
+
     args = parser.parse_args()
 
     # ── Load config ──────────────────────────────────────────────────────────
@@ -465,6 +557,11 @@ Examples
         print(f"  output    : {plans_path}")
         print("\nFull params:")
         print(json.dumps(params, indent=2, default=str))
+        return
+
+    # ── Modal path ────────────────────────────────────────────────────────────
+    if args.modal or args.modal_async:
+        _run_on_modal(args.run_name, params, config_path, async_mode=args.modal_async)
         return
 
     # ── Validate graph ────────────────────────────────────────────────────────

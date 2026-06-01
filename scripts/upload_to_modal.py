@@ -23,9 +23,9 @@ VOLUME = "fdga-chain-data"
 # volume_path is relative to the volume root.
 # Volume is mounted at /data, so volume_path "ensembles" → /data/ensembles.
 UPLOAD_DIRS = [
-    ("data/ensembles",  "ensembles"),   # parquet + meta + stability JSON
-    ("data/states",     "states"),      # config.json per state
-    ("data/graphs",     "graphs"),      # pre-built GerryChain graphs (optional)
+    ("data/graphs",    "graphs"),     # REQUIRED for ensemble compute on Modal
+    ("data/ensembles", "ensembles"),  # parquet + meta + stability JSON (API)
+    ("data/states",    "states"),     # config.json per state (API)
 ]
 
 # Individual raw files — only the ones the API actually reads for map endpoints.
@@ -116,9 +116,14 @@ def main():
     else:
         print("✓ Upload complete.")
         print("\nNext steps:")
-        print("  1. modal run modal_app.py::list_volume   ← verify contents")
-        print("  2. modal deploy modal_app.py              ← deploy the API")
-        print("  3. Copy the printed URL into frontend/index.html → window.API_BASE_OVERRIDE")
+        print("  1. modal run modal_app.py::list_volume          ← verify contents")
+        print("  2. modal deploy modal_app.py                     ← deploy API + ensemble compute")
+        print("  3. Test an ensemble run (small):")
+        print("       uv run python scripts/run_ensemble.py \\")
+        print("           --run-name test_run --n-steps 100 --no-db --modal")
+        print("  4. Full run:")
+        print("       uv run python scripts/run_ensemble.py \\")
+        print("           --run-name congress_baseline_v1 --modal")
 
 
 if __name__ == "__main__":
