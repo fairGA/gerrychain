@@ -86,20 +86,39 @@ data_volume = modal.Volume.from_name("fdga-chain-data", create_if_missing=True)
 # ---------------------------------------------------------------------------
 
 _SECRETS = [
-    modal.Secret.from_name("fdga-chain-secrets", required=False),  # MAPBOX_TOKEN etc.
-    modal.Secret.from_name("fdga-chain-db",      required=False),  # DATABASE_URL
+    modal.Secret.from_name("fdga-chain-secrets"),  # MAPBOX_TOKEN etc.
+    modal.Secret.from_name("fdga-chain-db"),        # DATABASE_URL
 ]
 
 # ---------------------------------------------------------------------------
 # Image — API server (lean, no scripts needed)
 # ---------------------------------------------------------------------------
 
+# All PyPI-installable dependencies (fdp is a local package — excluded here;
+# Modal doesn't need it because params are fully resolved before dispatch).
+_PYPI_DEPS = [
+    "fastapi>=0.135.3",
+    "fiona>=1.10.1",
+    "geopandas>=1.1.3",
+    "gerrychain>=0.3.2",
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "psycopg[binary]>=3.1",
+    "pyarrow>=14.0",
+    "pygris>=0.1",
+    "pyproj>=3.6",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+    "shapely>=2.0",
+    "uvicorn[standard]>=0.29",
+]
+
 api_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("libgdal-dev", "gdal-bin", "libspatialindex-dev")
-    .pip_install_from_pyproject("pyproject.toml")
-    .copy_local_dir("api",          "/root/api")
-    .copy_local_file("pyproject.toml", "/root/pyproject.toml")
+    .pip_install(_PYPI_DEPS)
+    .add_local_dir("api",             remote_path="/root/api")
+    .add_local_file("pyproject.toml", remote_path="/root/pyproject.toml")
 )
 
 # ---------------------------------------------------------------------------
@@ -109,9 +128,9 @@ api_image = (
 ensemble_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("libgdal-dev", "gdal-bin", "libspatialindex-dev")
-    .pip_install_from_pyproject("pyproject.toml")
-    .copy_local_dir("scripts",         "/root/scripts")
-    .copy_local_file("pyproject.toml", "/root/pyproject.toml")
+    .pip_install(_PYPI_DEPS)
+    .add_local_dir("scripts",         remote_path="/root/scripts")
+    .add_local_file("pyproject.toml", remote_path="/root/pyproject.toml")
 )
 
 # ---------------------------------------------------------------------------
@@ -130,7 +149,7 @@ app = modal.App("fdga-chain")
     cpu     = 2,
     memory  = 4096,
     timeout = 600,
-    keep_warm = 1,
+    min_containers = 1,
     secrets = _SECRETS,
 )
 @modal.asgi_app()
@@ -181,8 +200,10 @@ def run_single_chain_modal(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from scripts.run_ensemble import run_chain, DISTRICT_COLS
+    from scripts.run_ensemble import run_chain
     from gerrychain import Graph
+
+    DISTRICT_COLS = {"house": "HDIST", "senate": "SDIST", "congress": "CDIST"}
 
     mcmc     = params["mcmc"]
     chamber  = params["chamber"]
@@ -313,7 +334,7 @@ def run_ensemble_on_modal(run_name: str, params: dict) -> dict:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from scripts.run_ensemble import catalog_write_start, catalog_write_end
+    from scripts.run_ensemble import catalog_write_start, catalog_write_end  # psycopg only, no fdp
 
     mcmc      = params["mcmc"]
     chamber   = params["chamber"]["name"]
