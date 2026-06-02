@@ -90,7 +90,10 @@ DEFAULT_CONFIGS: dict[str, Path] = {
 }
 
 # Canonical district column per chamber in the dual graph
-DISTRICT_COLS = {"house": "HDIST", "senate": "SDIST", "congress": "CDIST"}
+# District column defaults kept for backward-compat when no config is loaded.
+# Preferred: set chamber.district_col in the benchmark YAML, or use
+# BenchmarkConfig.chamber.effective_district_col().
+_DISTRICT_COL_DEFAULTS = {"house": "HDIST", "senate": "SDIST", "congress": "CDIST"}
 
 
 # ---------------------------------------------------------------------------
@@ -678,17 +681,25 @@ Examples
         print("  WARNING: no GEOID attribute in graph — using node IDs as geoids")
         geoid_map = {n: str(n) for n in graph.nodes()}
 
-    # Resolve district column
-    dist_col = DISTRICT_COLS.get(cfg.chamber.name, "CDIST")
+    # Resolve district column — priority order:
+    #   1. YAML chamber.district_col (explicit, any state/chamber)
+    #   2. Auto-detected from graph: any attribute matching *DIST* and chamber prefix
+    #   3. Fallback defaults for backward-compat (GA-specific: CDIST/SDIST/HDIST)
+    dist_col = cfg.chamber.effective_district_col()
     if dist_col not in sample_attrs:
-        fallbacks = [k for k in sample_attrs
-                     if cfg.chamber.name[:3].upper() in k.upper() and "DIST" in k.upper()]
-        if not fallbacks:
+        # Try to find any *DIST* attribute in the graph
+        dist_candidates = [k for k in sample_attrs if "DIST" in k.upper()]
+        chamber_prefix  = cfg.chamber.name[:1].upper()   # C, S, H, etc.
+        # Prefer ones matching the chamber name prefix
+        preferred = [k for k in dist_candidates if k.upper().startswith(chamber_prefix)]
+        fallback  = preferred or dist_candidates
+        if not fallback:
             print(f"ERROR: district column '{dist_col}' not found in graph.")
-            print(f"  Available attributes: {list(sample_attrs.keys())}")
+            print(f"  Graph attributes: {list(sample_attrs.keys())}")
+            print(f"  Set chamber.district_col in your benchmark YAML to fix this.")
             sys.exit(1)
-        dist_col = fallbacks[0]
-        print(f"  Using district column: {dist_col}")
+        dist_col = fallback[0]
+        print(f"  Auto-detected district column: {dist_col}")
 
     # ── Catalog start ─────────────────────────────────────────────────────────
     if not args.no_db:
