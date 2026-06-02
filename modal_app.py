@@ -359,11 +359,19 @@ def run_ensemble_on_modal(run_name: str, params: dict) -> dict:
         # Run chains — parallel for n_chains > 1, single call otherwise
         if n_chains > 1:
             print(f"Running {n_chains} chains in parallel on Modal…")
-            chain_paths = list(
-                run_single_chain_modal.starmap(
-                    [(run_name, i, params) for i in range(n_chains)]
-                )
-            )
+            # Collect results individually so one chain failure doesn't kill all chains.
+            chain_paths = []
+            for result in run_single_chain_modal.starmap(
+                [(run_name, i, params) for i in range(n_chains)],
+                return_exceptions=True,
+            ):
+                if isinstance(result, Exception):
+                    print(f"  WARNING: a chain failed — {type(result).__name__}: {result}")
+                else:
+                    chain_paths.append(result)
+            if not chain_paths:
+                raise RuntimeError("All chains failed — no usable draws produced.")
+            print(f"  {len(chain_paths)}/{n_chains} chains succeeded.")
         else:
             print("Running 1 chain on Modal…")
             chain_paths = [run_single_chain_modal.remote(run_name, 0, params)]
@@ -377,6 +385,9 @@ def run_ensemble_on_modal(run_name: str, params: dict) -> dict:
         draw_offset = 0
 
         for path in chain_paths:
+            if not os.path.exists(path):
+                print(f"  WARNING: chain file not found: {path} — skipping")
+                continue
             tbl    = pq.read_table(path)
             draws  = tbl.column("draw").to_pylist()
             max_d  = max(draws)
