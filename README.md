@@ -43,8 +43,13 @@ fdga-chain/
 │   ├── build_graph.py        ← VTD shapefile → dual graph (largest-overlap join)
 │   ├── run_ensemble.py       ← ReCom MCMC runner (config-driven, Modal-aware)
 │   ├── upload_to_modal.py    ← Upload graphs + data to Modal volume
-│   └── fetch_boundaries.py   ← Download enacted boundary files
-├── scripts/archive/          ← Superseded scripts (kept for reference)
+│   ├── fetch_boundaries.py   ← Download enacted boundary files
+│   ├── fetch_precinct_data.py ← Download MGGG precinct shapefiles (other states)
+│   ├── prep_data.py          ← Normalise MGGG column names for GerryChain
+│   ├── fetch_elections.py    ← Download election results from OpenElections
+│   ├── compute_metrics.py    ← Compute fairness metrics from local elections.json
+│   └── export_static.py      ← Pre-compute API responses as static JSON (GitHub Pages)
+├── scripts/archive/          ← Truly one-time scripts
 ├── modal_app.py              ← Modal app definition, secrets, volume mounts
 ├── pyproject.toml
 └── .env.example
