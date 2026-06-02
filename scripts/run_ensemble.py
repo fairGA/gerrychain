@@ -280,7 +280,7 @@ def run_chain(
         pop_col      = pop_column,
         pop_target   = ideal_pop,
         epsilon      = epsilon,       # tight — keeps draws within target tolerance
-        node_repeats = 10,            # more spanning-tree attempts per step
+        node_repeats = 2,             # 2 pair attempts per step — quick fail, let _safe retry
     )
 
     chain = MarkovChain(
@@ -296,7 +296,7 @@ def run_chain(
     draw_idx    = 0
     start       = time.time()
 
-    _MAX_CONSECUTIVE_FAILURES = 50
+    _MAX_CONSECUTIVE_FAILURES = 5
 
     def _safe(c):
         """
