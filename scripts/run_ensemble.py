@@ -71,6 +71,7 @@ from gerrychain import GeographicPartition, Graph, MarkovChain
 from gerrychain.accept import always_accept
 from gerrychain.constraints import within_percent_of_ideal_population
 from gerrychain.proposals import recom, reversible_recom
+from gerrychain.tree import bipartition_tree
 from gerrychain.updaters import Tally, cut_edges
 
 # ---------------------------------------------------------------------------
@@ -274,14 +275,30 @@ def run_chain(
 
     initial = GeographicPartition(graph, district_col, updaters=updaters)
 
-    algo_fn  = reversible_recom if algo == "reversible_recom" else recom
-    proposal = partial(
-        algo_fn,
-        pop_col      = pop_column,
-        pop_target   = ideal_pop,
-        epsilon      = epsilon,       # tight — keeps draws within target tolerance
-        node_repeats = 2,             # 2 pair attempts per step — quick fail, let _safe retry
-    )
+    # Cap bipartition attempts at 500 per pair attempt.
+    # Default is 10000 — but BipartitionWarning fires at 1000, meaning the
+    # chain can spin 1000–9999 times printing warnings without raising the
+    # catchable RuntimeError. Capping at 500 makes failures come fast as
+    # RuntimeErrors that _safe handles cleanly.
+    # Only applies to recom; reversible_recom uses a different internals.
+    fast_bipartition = partial(bipartition_tree, max_attempts=500)
+
+    if algo == "reversible_recom":
+        proposal = partial(
+            reversible_recom,
+            pop_col    = pop_column,
+            pop_target = ideal_pop,
+            epsilon    = epsilon,
+        )
+    else:
+        proposal = partial(
+            recom,
+            pop_col      = pop_column,
+            pop_target   = ideal_pop,
+            epsilon      = epsilon,
+            node_repeats = 2,
+            method       = fast_bipartition,
+        )
 
     chain = MarkovChain(
         proposal      = proposal,
