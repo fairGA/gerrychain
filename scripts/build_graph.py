@@ -116,10 +116,22 @@ def load_vtd(vtd_path: Path) -> gpd.GeoDataFrame:
 
 def join_districts(vtd_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    Add HDIST, SDIST, CDIST columns to the VTD GeoDataFrame via centroid-in-
-    polygon spatial joins against the three enacted district shapefiles.
+    Add HDIST, SDIST, CDIST columns to the VTD GeoDataFrame.
+
+    Uses largest-overlap (intersection area) assignment: each VTD is assigned
+    to whichever enacted district covers the greatest share of its area.
+
+    This is correct for all chambers, including State House (180 districts)
+    where districts are often smaller than a VTD and centroid-in-polygon
+    produces large population deviations.
     """
+    import warnings
+
     gdf = vtd_gdf.copy()
+    # Work in a projected CRS so area calculations are meaningful
+    proj_crs = "EPSG:32617"   # UTM zone 17N — covers Georgia
+
+    gdf_proj = gdf.to_crs(proj_crs)
 
     for chamber, (shp_path, out_col) in ENACTED.items():
         print(f"\n  Joining {chamber} districts ({shp_path.name})…")
@@ -129,13 +141,9 @@ def join_districts(vtd_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
             gdf[out_col] = 0
             continue
 
-        enacted = gpd.read_file(shp_path)
+        enacted = gpd.read_file(shp_path).to_crs(proj_crs)
 
-        # Reproject to match VTDs
-        if enacted.crs != gdf.crs:
-            enacted = enacted.to_crs(gdf.crs)
-
-        # District column in enacted shapefile is always "DISTRICT"
+        # District column in enacted shapefile
         dist_src = "DISTRICT"
         if dist_src not in enacted.columns:
             alt = next((c for c in enacted.columns
@@ -148,22 +156,28 @@ def join_districts(vtd_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
                 gdf[out_col] = 0
                 continue
 
-        # Centroid join — faster than polygon overlap, correct for well-nested VTDs
-        centroids = gdf[["GEOID20", "geometry"]].copy()
-        centroids.geometry = gdf.geometry.centroid
+        # Largest-overlap join:
+        #   1. Compute intersection polygons between each VTD and each district
+        #   2. Compute area of each intersection
+        #   3. Assign VTD to the district with the largest intersection area
+        print(f"    Computing intersections (largest-overlap method)…")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            overlay = gpd.overlay(
+                gdf_proj[["GEOID20", "geometry"]],
+                enacted[["geometry", dist_src]],
+                how="intersection",
+                keep_geom_type=False,
+            )
 
-        joined = gpd.sjoin(
-            centroids,
-            enacted[["geometry", dist_src]],
-            how="left",
-            predicate="within",
-        )
+        overlay["_area"] = overlay.geometry.area
 
-        # Handle duplicates from VTDs whose centroid falls on a boundary
-        joined = joined[~joined.index.duplicated(keep="first")]
+        # For each VTD, pick the district with the largest intersection area
+        best_idx = overlay.groupby("GEOID20")["_area"].idxmax()
+        best     = overlay.loc[best_idx].set_index("GEOID20")
+        dist_map = best[dist_src].to_dict()
 
-        dist_map = joined[dist_src].to_dict()
-        gdf[out_col] = gdf.index.map(dist_map)
+        gdf[out_col] = gdf["GEOID20"].map(dist_map)
 
         # Convert to integer (source may be string "01", "1", etc.)
         gdf[out_col] = (

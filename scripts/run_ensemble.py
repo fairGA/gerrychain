@@ -213,12 +213,25 @@ def run_chain(
 
     Returns
     -------
-    plan_matrix : np.ndarray  (n_usable_draws, n_nodes)  dtype int16
+    plan_matrix : np.ndarray  (1 + n_usable_draws, n_nodes)  dtype int16
+        Row 0   = enacted plan (from graph's district_col attribute)
+        Rows 1+ = MCMC draws after burn-in
+
     node_order  : list of graph node IDs (column order for plan_matrix)
+
+    Design:
+    - Draw 1 (row 0) is ALWAYS the enacted plan read directly from the graph
+      column, regardless of burn_in. This is not subject to epsilon validation.
+    - The chain starts from a random valid partition built with recursive_tree_part,
+      so it always satisfies epsilon from step 0 no matter what the enacted plan's
+      VTD-level population deviation is.
+    - Burn-in steps are discarded before saving chain draws.
     """
+    import random as _random
+    from gerrychain.tree import recursive_tree_part
+
     if seed is not None:
-        import random
-        random.seed(seed)
+        _random.seed(seed)
         np.random.seed(seed)
 
     updaters = {
@@ -226,11 +239,34 @@ def run_chain(
         "cut_edges":  cut_edges,
     }
 
-    initial      = GeographicPartition(graph, district_col, updaters=updaters)
-    n_districts  = len(initial.parts)
-    total_pop    = sum(initial["population"].values())
-    ideal_pop    = total_pop / n_districts
+    # ── Derive dimensions from the graph ────────────────────────────────────
+    node_order  = list(graph.nodes())
+    n_nodes     = len(node_order)
+    node_index  = {n: i for i, n in enumerate(node_order)}
+
+    total_pop   = sum(graph.nodes[n][pop_column] for n in node_order)
+    n_districts = len({graph.nodes[n][district_col] for n in node_order})
+    ideal_pop   = total_pop / n_districts
     print(f"  {n_districts} districts | ideal pop {ideal_pop:,.0f} | ε={epsilon*100:.1f}%")
+
+    # ── Row 0: enacted plan — read directly from graph, no validity check ───
+    enacted_row = np.array(
+        [graph.nodes[n][district_col] for n in node_order], dtype=np.int16
+    )
+
+    # ── Random valid initial state for the chain ─────────────────────────────
+    # recursive_tree_part guarantees every district is within epsilon of ideal.
+    # This decouples chain validity from enacted-plan VTD-level deviations.
+    print(f"  Building random valid seed partition (ε={epsilon*100:.1f}%)…")
+    seed_assignment = recursive_tree_part(
+        graph,
+        range(1, n_districts + 1),
+        ideal_pop,
+        pop_column,
+        epsilon,
+        node_repeats=2,
+    )
+    initial = GeographicPartition(graph, seed_assignment, updaters=updaters)
 
     algo_fn  = reversible_recom if algo == "reversible_recom" else recom
     proposal = partial(
@@ -249,9 +285,6 @@ def run_chain(
         total_steps   = n_steps,
     )
 
-    node_order  = list(graph.nodes())
-    n_nodes     = len(node_order)
-    node_index  = {n: i for i, n in enumerate(node_order)}
     n_usable    = max(n_steps - burn_in, 0)
     plan_matrix = np.zeros((n_usable, n_nodes), dtype=np.int16)
     draw_idx    = 0
@@ -288,7 +321,10 @@ def run_chain(
 
     runtime = time.time() - start
     print(f"  Chain done: {draw_idx:,} draws in {runtime/60:.1f} min")
-    return plan_matrix[:draw_idx], node_order
+
+    # Prepend enacted plan as row 0; chain draws follow
+    combined = np.vstack([enacted_row[np.newaxis, :], plan_matrix[:draw_idx]])
+    return combined, node_order
 
 
 # ---------------------------------------------------------------------------
@@ -376,10 +412,11 @@ def _run_on_modal(
     print()
 
     try:
-        fn = modal.Function.lookup("fdga-chain", "run_ensemble_on_modal")
-    except modal.exception.NotFoundError:
-        print("ERROR: Modal app 'fdga-chain' not found or not deployed.")
+        fn = modal.Function.from_name("fdga-chain", "run_ensemble_on_modal")
+    except Exception as e:
+        print("ERROR: Could not find Modal function 'run_ensemble_on_modal' in app 'fdga-chain'.")
         print("  Deploy it first: modal deploy modal_app.py")
+        print(f"  Detail: {e}")
         sys.exit(1)
 
     if async_mode:
