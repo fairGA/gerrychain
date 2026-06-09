@@ -314,6 +314,9 @@ cat(paste(paste(geoids, dists, sep=","), collapse="\\n"), "\\n")
     })
 
     # ── Concatenate: enacted + all chains ─────────────────────────────────────
+    # Reload volume so this container sees files committed by the chain containers
+    data_volume.reload()
+
     tables = [enacted_table]
     for cr in chain_results:
         tables.append(pq.read_table(cr["output_path"]))
@@ -321,7 +324,7 @@ cat(paste(paste(geoids, dists, sep=","), collapse="\\n"), "\\n")
     final_table = pa.concat_tables(tables)
     final_path  = f"/data/ensemble/{run_name}_plans.parquet"
 
-    pq.write_table(final_table, final_path, compression="zstd")
+    pq.write_table(final_table, final_path, compression="snappy")
 
     # Clean up per-chain temp files
     for cr in chain_results:
