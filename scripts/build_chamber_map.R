@@ -54,7 +54,7 @@ if (!file.exists(district_shp)) stop("District shapefile not found: ", district_
 
 # ── Step 1: Load VTD shapefile ────────────────────────────────────────────────
 cat("[1/5] Loading VTD shapefile…\n")
-vtd <- st_read(paste0("zip://", vtd_zip), quiet = TRUE)
+vtd <- st_read(paste0("/vsizip/", vtd_zip), quiet = TRUE)
 
 vtd$GEOID      <- as.character(vtd$GEOID20)
 vtd$COUNTYFP20 <- as.character(vtd$COUNTYFP20)

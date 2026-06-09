@@ -491,6 +491,7 @@ def build_map(
         print(f"Uploading raw inputs for '{chamber}' to Modal volume…")
         with data_volume.batch_upload(force=True) as batch:
             batch.put_file(str(vtd_zip), "/raw/ga_pl2020_vtd.zip")
+            print(f"  ✓ {vtd_zip.name} → /raw/ga_pl2020_vtd.zip  ({vtd_zip.stat().st_size / 1024 / 1024:.1f} MB)")
             for shp_path in shp_files:
                 remote = f"/raw/shapefiles/{shp_subdir}/{shp_path.name}"
                 batch.put_file(str(shp_path), remote)
