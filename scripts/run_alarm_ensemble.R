@@ -131,7 +131,7 @@ out_dir <- dirname(output_path)
 if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
 
 cat(sprintf("[ALARM] Writing parquet: %s (%d rows)\n", output_path, nrow(df)))
-arrow::write_parquet(df, output_path, compression = "zstd")
+arrow::write_parquet(df, output_path, compression = "snappy")
 
 size_mb <- file.info(output_path)$size / 1048576
 cat(sprintf("[ALARM] Done. %.1f MB, %.1f sec total.\n", size_mb, t_elapsed))
