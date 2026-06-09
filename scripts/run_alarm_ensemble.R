@@ -88,7 +88,6 @@ plans <- redist_smc(
   map,
   nsims       = nsims,
   counties    = counties_vec,
-  pop_tol     = pop_tol,
   compactness = compactness,
   verbose     = TRUE
 )
