@@ -39,9 +39,6 @@ modal_app.py — Deploy fdga-chain (API + ensemble compute) to Modal.
        # Mapbox token (for map endpoints)
        modal secret create fdga-chain-secrets MAPBOX_TOKEN=pk.eyJ1...
 
-       # Supabase connection (for ensemble run catalog)
-       modal secret create fdga-chain-db DATABASE_URL=postgresql://...
-
   4. Upload data to the volume:
        python scripts/upload_to_modal.py        # uploads graphs, ensembles, raw shapefiles
 
@@ -87,7 +84,6 @@ data_volume = modal.Volume.from_name("fdga-chain-data", create_if_missing=True)
 
 _SECRETS = [
     modal.Secret.from_name("fdga-chain-secrets"),  # MAPBOX_TOKEN etc.
-    modal.Secret.from_name("fdga-chain-db"),        # DATABASE_URL
 ]
 
 # ---------------------------------------------------------------------------

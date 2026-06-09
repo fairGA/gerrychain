@@ -228,14 +228,12 @@ footer{text-align:center;padding:1.8rem;font-size:.76rem;color:var(--gray)}
 .map-layer-btn:hover:not(.active){border-color:#aab}
 
 /* ── History / Timeline view ── */
-/* Top strip: map left | year + timeline right */
-.history-top{display:grid;grid-template-columns:1fr 290px;gap:.65rem;align-items:start}
-/* Bottom strip: summary | cracking | district table */
-.history-bottom{display:grid;grid-template-columns:190px 185px 1fr;gap:.65rem;margin-top:.65rem}
-@media(max-width:960px){.history-top{grid-template-columns:1fr}.history-bottom{grid-template-columns:1fr 1fr}}
-
-.history-map-wrap{position:relative;border-radius:10px;overflow:hidden;box-shadow:var(--shadow)}
-#history-map{height:310px;width:100%}
+/* Controls row: year badge + timeline slider */
+.history-controls{display:flex;gap:.65rem;align-items:start;margin-bottom:.65rem}
+.history-controls .history-year-badge{flex-shrink:0;min-width:220px}
+/* Data strip: summary | cracking | wasted votes table */
+.history-bottom{display:grid;grid-template-columns:1fr 1fr 2fr;gap:.65rem}
+@media(max-width:960px){.history-controls{flex-direction:column}.history-bottom{grid-template-columns:1fr 1fr}}
 
 /* Year display — compact horizontal */
 .history-year-badge{
@@ -1573,13 +1571,11 @@ async function renderSourcesView() {
 
 // ── History / Timeline view ───────────────────────────────────────────────────
 
-let _historyMap = null;          // Mapbox GL JS instance
-let _historyChamber = null;      // which chamber the map is showing
+let _historyChamber = null;      // which chamber is showing
 let _historyYearIdx = 0;         // current slider index
 let _historyCycles = [];         // [{year, label, event, has_boundaries, has_elections, has_metrics}]
 let _historyMetricsCache = {};   // {`chamber_year`: metricsObj}
 let _historyLoadingYear = null;  // debounce: don't double-load
-let _historyMapFitted = false;   // true after first fitBounds — don't reset zoom on slider moves
 let _historyElecCache = {};      // {`chamber_year`: elecObj} for cracking/packing comparison
 
 // Georgia-specific timeline events (beyond redistricting cycles)
@@ -1613,18 +1609,6 @@ function demPctToColor(pct) {
   }
 }
 
-// Build Mapbox color expression from GeoJSON features' dem_pct
-function buildMapboxColorExpr() {
-  return ['case',
-    ['==', ['get', 'dem_pct'], null], '#aaaaaa',
-    ['interpolate', ['linear'], ['get', 'dem_pct'],
-      0,   '#c0392b',
-      0.5, '#9b59b6',
-      1,   '#1a4b8c',
-    ]
-  ];
-}
-
 // Merge election data into GeoJSON features by district_id
 function mergeElections(geojson, elections) {
   if (!elections?.districts) return geojson;
@@ -1655,73 +1639,28 @@ function mergeElections(geojson, elections) {
 async function renderHistoryView(chamber) {
   const main = document.getElementById('main');
 
-  if (!window.MAPBOX_TOKEN) {
-    main.innerHTML = `
-      <div class="history-layout">
-        <div class="token-notice">
-          <h3>Mapbox Token Required</h3>
-          <p style="font-size:.85rem;color:var(--gray);max-width:420px">
-            The History tab uses Mapbox GL JS for interactive maps.<br>
-            Add your token in <code>frontend/index.html</code>:
-          </p>
-          <code>window.MAPBOX_TOKEN = 'pk.eyJ1IjoieW91...';</code>
-          <p style="font-size:.78rem;color:var(--gray);margin-top:.5rem">
-            Free tokens available at
-            <a href="https://account.mapbox.com/" target="_blank">account.mapbox.com</a>
-          </p>
-        </div>
-        <div class="history-sidebar">
-          <div class="history-year-badge">
-            <div class="history-year-num">—</div>
-            <div class="history-year-event">Set Mapbox token to enable maps</div>
-          </div>
-        </div>
-      </div>`;
-    return;
-  }
-
-  // Destroy existing map on chamber change
-  if (_historyMap && _historyChamber !== chamber) {
-    _historyMap.remove();
-    _historyMap = null;
-  }
   _historyChamber = chamber;
-  _historyMapFitted = false;  // new chamber → allow fitBounds once
 
   main.innerHTML = `
-    <div class="history-top">
-      <div class="history-map-wrap">
-        <div id="history-map"></div>
-        <div class="map-legend-overlay">
-          <div style="font-size:.6rem;font-weight:700;color:var(--gray);margin-bottom:.1rem">PARTISAN LEAN</div>
-          <div class="legend-gradient-bar"></div>
-          <div class="legend-gradient-labels"><span>100% R</span><span>50/50</span><span>100% D</span></div>
+    <div class="history-controls">
+      <div class="history-year-badge" id="history-year-badge">
+        <div>
+          <div class="history-year-num" id="history-year-num">…</div>
+          <div class="history-year-event" id="history-year-event">Loading…</div>
         </div>
-        <div id="history-district-info" style="display:none;position:absolute;top:.6rem;left:.6rem;background:rgba(255,255,255,.95);border-radius:8px;padding:.45rem .65rem;box-shadow:0 2px 8px rgba(0,0,0,.18);font-size:.74rem;line-height:1.5;pointer-events:none;max-width:160px">
-          <div id="history-district-body"></div>
+        <div class="history-year-arrows">
+          <button class="history-arrow-btn" id="btn-prev" title="Previous cycle (←)" onclick="_historyStep(-1)">&#8592;</button>
+          <button class="history-arrow-btn" id="btn-next" title="Next cycle (→)" onclick="_historyStep(1)">&#8594;</button>
         </div>
       </div>
 
-      <div style="display:flex;flex-direction:column;gap:.55rem">
-        <div class="history-year-badge" id="history-year-badge">
-          <div>
-            <div class="history-year-num" id="history-year-num">…</div>
-            <div class="history-year-event" id="history-year-event">Loading…</div>
-          </div>
-          <div class="history-year-arrows">
-            <button class="history-arrow-btn" id="btn-prev" title="Previous cycle (←)" onclick="_historyStep(-1)">&#8592;</button>
-            <button class="history-arrow-btn" id="btn-next" title="Next cycle (→)" onclick="_historyStep(1)">&#8594;</button>
-          </div>
+      <div class="timeline-card" style="flex:1;padding:.65rem .85rem">
+        <h4 style="margin-bottom:.5rem">Redistricting Timeline <span style="font-weight:400;color:var(--gray);font-size:.65rem">← → keys</span></h4>
+        <div class="timeline-track">
+          <input type="range" class="timeline-range" id="timeline-slider" min="0" max="0" value="0" step="1">
         </div>
-
-        <div class="timeline-card" style="padding:.65rem .85rem">
-          <h4 style="margin-bottom:.5rem">Redistricting Timeline <span style="font-weight:400;color:var(--gray);font-size:.65rem">← → keys</span></h4>
-          <div class="timeline-track">
-            <input type="range" class="timeline-range" id="timeline-slider" min="0" max="0" value="0" step="1">
-          </div>
-          <div class="timeline-ticks" id="timeline-ticks"></div>
-          <div class="timeline-events" id="timeline-events" style="max-height:130px;overflow-y:auto"></div>
-        </div>
+        <div class="timeline-ticks" id="timeline-ticks"></div>
+        <div class="timeline-events" id="timeline-events" style="max-height:130px;overflow-y:auto"></div>
       </div>
     </div>
 
@@ -1740,24 +1679,6 @@ async function renderHistoryView(chamber) {
       </div>
     </div>`;
 
-  // Init Mapbox
-  mapboxgl.accessToken = window.MAPBOX_TOKEN;
-  if (!_historyMap) {
-    _historyMap = new mapboxgl.Map({
-      container: 'history-map',
-      style: 'mapbox://styles/mapbox/light-v11',
-      center: [-83.5, 32.7],
-      zoom: 6,
-    });
-    _historyMap.addControl(new mapboxgl.NavigationControl(), 'top-right');
-
-    _historyMap.on('load', () => _historyMapDidLoad(chamber));
-  } else {
-    // Map already initialized — swap container and reload data
-    _historyMap.resize();
-    _historyMapLoadData(chamber, _historyCycles[_historyYearIdx]);
-  }
-
   // Load cycles from API
   try {
     const cycles = await fetchApi(`/api/states/${ACTIVE_STATE}/${chamber}/cycles`).then(r => r.json());
@@ -1772,72 +1693,9 @@ async function renderHistoryView(chamber) {
   }
 }
 
-function _historyMapDidLoad(chamber) {
-  // Add empty sources + layers; data filled in by _historyMapLoadData
-  _historyMap.addSource('districts', {type:'geojson', data:{type:'FeatureCollection',features:[]}});
-
-  _historyMap.addLayer({
-    id: 'districts-fill',
-    type: 'fill',
-    source: 'districts',
-    paint: {
-      'fill-color': buildMapboxColorExpr(),
-      'fill-opacity': ['case', ['boolean', ['feature-state', 'hover'], false], 0.85, 0.6],
-    },
-  });
-
-  _historyMap.addLayer({
-    id: 'districts-outline',
-    type: 'line',
-    source: 'districts',
-    paint: {
-      'line-color': '#ffffff',
-      'line-width': ['interpolate', ['linear'], ['zoom'], 5, 0.5, 10, 1.5],
-    },
-  });
-
-  _historyMap.addLayer({
-    id: 'districts-outline-hover',
-    type: 'line',
-    source: 'districts',
-    paint: {
-      'line-color': '#333333',
-      'line-width': 2.5,
-    },
-    filter: ['==', ['get', 'district_id'], ''],
-  });
-
-  // Hover interaction
-  let hoveredId = null;
-  _historyMap.on('mousemove', 'districts-fill', e => {
-    if (!e.features?.length) return;
-    if (hoveredId !== null) {
-      _historyMap.setFeatureState({source:'districts', id:hoveredId}, {hover:false});
-    }
-    hoveredId = e.features[0].id;
-    _historyMap.setFeatureState({source:'districts', id:hoveredId}, {hover:true});
-    _historyMap.setFilter('districts-outline-hover', ['==', ['get', 'district_id'], e.features[0].properties.district_id]);
-    _showDistrictHover(e.features[0].properties);
-    _historyMap.getCanvas().style.cursor = 'pointer';
-  });
-  _historyMap.on('mouseleave', 'districts-fill', () => {
-    if (hoveredId !== null) {
-      _historyMap.setFeatureState({source:'districts', id:hoveredId}, {hover:false});
-      hoveredId = null;
-    }
-    _historyMap.setFilter('districts-outline-hover', ['==', ['get', 'district_id'], '']);
-    document.getElementById('history-district-info')?.style && (document.getElementById('history-district-info').style.display='none');
-    _historyMap.getCanvas().style.cursor = '';
-  });
-
-  // Load current year
-  if (_historyCycles.length) {
-    _historyMapLoadData(_historyChamber, _historyCycles[_historyYearIdx]);
-  }
-}
 
 async function _historyMapLoadData(chamber, cycleObj) {
-  if (!cycleObj || !_historyMap) return;
+  if (!cycleObj) return;
   const {year, label, event} = cycleObj;
   if (_historyLoadingYear === year) return;
   _historyLoadingYear = year;
@@ -1852,19 +1710,13 @@ async function _historyMapLoadData(chamber, cycleObj) {
 
   // Show loading in stats
   const statsEl = document.getElementById('history-stats');
-  if (statsEl) statsEl.innerHTML = `<h4>Election Results</h4><div class="loading" style="padding:.5rem 0;font-size:.8rem">Loading ${year}…</div>`;
-
-  // Fetch boundaries + elections in parallel
-  const boundaryUrl = year === 2021
-    ? `/api/maps/${ACTIVE_STATE}/${chamber}/enacted`
-    : `/api/states/${ACTIVE_STATE}/${chamber}/boundaries/${year}`;
+  if (statsEl) statsEl.innerHTML = `<h4>Summary</h4><div class="loading" style="padding:.5rem 0;font-size:.8rem">Loading ${year}…</div>`;
 
   // Find previous cycle year for comparison
   const cycleIdx = _historyCycles.findIndex(c => c.year === year);
   const prevYear = cycleIdx > 0 ? _historyCycles[cycleIdx - 1].year : null;
 
-  const [geoResp, elecResp, metricsResp, prevElecResp] = await Promise.allSettled([
-    fetchApi(boundaryUrl).then(r => r.ok ? r.json() : null),
+  const [elecResp, metricsResp, prevElecResp] = await Promise.allSettled([
     _historyElecCache[`${chamber}_${year}`]
       ? Promise.resolve(_historyElecCache[`${chamber}_${year}`])
       : fetchApi(`/api/states/${ACTIVE_STATE}/${chamber}/elections/${year}`).then(r => r.ok ? r.json() : null),
@@ -1874,7 +1726,6 @@ async function _historyMapLoadData(chamber, cycleObj) {
       : Promise.resolve(_historyElecCache[`${chamber}_${prevYear}`] || null),
   ]);
 
-  const geo      = geoResp.status === 'fulfilled'     ? geoResp.value     : null;
   const elec     = elecResp.status === 'fulfilled'    ? elecResp.value    : null;
   const metrics  = metricsResp.status === 'fulfilled' ? metricsResp.value : null;
   const prevElec = prevElecResp.status === 'fulfilled' ? prevElecResp.value : null;
@@ -1882,40 +1733,6 @@ async function _historyMapLoadData(chamber, cycleObj) {
   // Cache election data for future slider moves
   if (elec)     _historyElecCache[`${chamber}_${year}`]     = elec;
   if (prevElec) _historyElecCache[`${chamber}_${prevYear}`] = prevElec;
-
-  if (geo) {
-    const merged = elec ? mergeElections(geo, elec) : geo;
-    // Add numeric ids for feature-state
-    merged.features = merged.features.map((f, i) => ({...f, id: i}));
-    if (_historyMap.getSource('districts')) {
-      _historyMap.getSource('districts').setData(merged);
-      // Fit bounds on first load or year change
-      if (merged.features.length) {
-        const bounds = new mapboxgl.LngLatBounds();
-        merged.features.forEach(f => {
-          const coords = f.geometry?.coordinates;
-          if (!coords) return;
-          const flat = f.geometry.type === 'Polygon' ? coords[0] :
-                       f.geometry.type === 'MultiPolygon' ? coords[0][0] : [];
-          flat.forEach(c => bounds.extend(c));
-        });
-        if (!bounds.isEmpty() && !_historyMapFitted) {
-          _historyMap.fitBounds(bounds, {padding:30, duration:600});
-          _historyMapFitted = true;
-        }
-      }
-    }
-  } else {
-    if (statsEl) statsEl.innerHTML = `
-      <h4>Election Results</h4>
-      <div class="interp-box" style="font-size:.78rem;line-height:1.5;margin-top:.3rem">
-        <strong>Map data not yet downloaded</strong> for ${year}.<br>
-        Run the pipeline to load historical maps:<br>
-        <code style="font-size:.72rem">python scripts/fetch_boundaries.py --state GA --year ${year}</code>
-      </div>`;
-    _historyLoadingYear = null;
-    return;
-  }
 
   _renderHistoryStats(chamber, year, elec, metrics, prevElec, prevYear);
   _historyLoadingYear = null;
@@ -2111,31 +1928,6 @@ function _renderHistoryStats(chamber, year, elec, metrics, prevElec, prevYear) {
     </div>`;
 }
 
-function _showDistrictHover(props) {
-  const card = document.getElementById('history-district-info');
-  const body = document.getElementById('history-district-body');
-  if (!card || !body) return;
-
-  const id     = props.district_id || props.DISTRICT || '?';
-  const winner = props.winner;
-  const dem    = props.dem_pct;
-  const demV   = props.dem_votes;
-  const repV   = props.rep_votes;
-
-  let html = `<strong>District ${id}</strong>`;
-  if (winner) {
-    const cls = winner === 'D' ? 'dem' : 'rep';
-    const pct = dem != null ? (dem*100).toFixed(1) : '—';
-    html += `<br><span class="stat-val ${cls}">${winner} wins — ${pct}% Dem</span>`;
-  }
-  if (demV != null && repV != null) {
-    html += `<br><span style="color:var(--gray);font-size:.74rem">
-      D: ${demV.toLocaleString()} · R: ${repV.toLocaleString()}
-    </span>`;
-  }
-  body.innerHTML = html;
-  card.style.display = 'block';
-}
 
 function _buildTimeline(chamber, cycles) {
   const slider = document.getElementById('timeline-slider');
@@ -2189,7 +1981,7 @@ function _buildTimeline(chamber, cycles) {
   _updateArrowButtons();
 
   // Kick off loading the initial year
-  if (cycles.length && _historyMap?.isStyleLoaded()) {
+  if (cycles.length) {
     _historyMapLoadData(chamber, cycles[_historyYearIdx]);
   }
 }
@@ -2235,7 +2027,6 @@ function renderActiveView() {
     if (leafletMap)       { leafletMap.remove(); leafletMap = null; districtLayer = null; stabilityLayer = null; }
     if (_mapboxMapTab)    { _mapboxMapTab.remove(); _mapboxMapTab = null; }
   }
-  if (activeView !== 'history' && _historyMap) { _historyMap.remove(); _historyMap = null; }
 
   if (activeView === 'sources') { renderSourcesView(); return; }
   if (!activeChamber) return;

@@ -17,6 +17,7 @@ dependencies = [
     "shapely>=2.1.2",
     "uvicorn[standard]>=0.44.0",
     "fdp",
+    "modal>=1.4.3",
 ]
 
 [tool.uv.sources]
