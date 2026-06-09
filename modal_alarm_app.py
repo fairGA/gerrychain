@@ -12,20 +12,23 @@ with redist + arrow + jsonlite installed on top.
     2. modal setup
     3. modal deploy modal_alarm_app.py
 
-  Upload the ALARM map RDS to the volume (one-time):
-    modal volume put fdga-chain-data \\
-        fdensemble/dataverse_files/GA_cd_2020/GA_cd_2020_map.rds \\
-        /alarm/GA_cd_2020_map.rds
+  Build a chamber's redist_map RDS (uploads raw inputs + builds in Modal):
+    modal run modal_alarm_app.py::build_map --chamber senate
+    modal run modal_alarm_app.py::build_map --chamber congress
+    modal run modal_alarm_app.py::build_map --chamber house
+
+    --no-upload   skip file upload (inputs already on volume)
+    --upload-only upload files but skip the build
 
   Run an ensemble (blocking — waits for result):
-    uv run python scripts/run_alarm_ensemble.py \\
-        --run-name congress_alarm_v1 \\
-        --modal
+    modal run modal_alarm_app.py::run_alarm_smc \\
+        --run-name fdga_baseline_benchmarks_2601_senate_alarm
 
-  Run async (fire-and-forget):
-    uv run python scripts/run_alarm_ensemble.py \\
-        --run-name congress_alarm_v1 \\
-        --modal-async
+  Run congress ALARM:
+    modal run modal_alarm_app.py::run_alarm_smc \\
+        --run-name fdga_baseline_benchmarks_2601_congress_alarm \\
+        --chamber congress --n-districts 14 --district-col cd_2020 \\
+        --pop-tol 0.01 --map-rds-path /data/maps/GA_cd_2020_map.rds
 
   Check volume contents:
     modal run modal_alarm_app.py::list_volume
@@ -35,8 +38,14 @@ with redist + arrow + jsonlite installed on top.
   Persistent volume "fdga-chain-data" (shared with GerryChain app):
 
     /alarm/           — congress ALARM map RDS (GA_cd_2020_map.rds)
-    /maps/            — other chamber ALARM map RDS files:
+    /maps/            — built chamber ALARM map RDS files:
                           GA_ss_2020_map.rds   — State Senate 56-district map
+                          GA_sh_2020_map.rds   — State House 180-district map
+    /raw/             — raw input files (uploaded once, reused forever):
+                          ga_pl2020_vtd.zip    — 2020 Census VTD shapefile
+                          shapefiles/congress/ — enacted congress district .shp
+                          shapefiles/senate/   — enacted senate district .shp
+                          shapefiles/house/    — enacted house district .shp
     /ensemble/        — plan parquets written by this app
 
 ─── Image notes ─────────────────────────────────────────────────────────────
@@ -104,10 +113,14 @@ alarm_image = (
         "R -e \"install.packages('arrow',    repos='https://cloud.r-project.org', dependencies=TRUE)\"",
         "R -e \"install.packages('jsonlite', repos='https://cloud.r-project.org', dependencies=TRUE)\"",
     )
-    # Bake the R runner script into the image
+    # Bake R scripts into the image — rebuilt only when file content changes
     .add_local_file(
         Path(__file__).parent / "scripts" / "run_alarm_ensemble.R",
         "/app/run_alarm_ensemble.R",
+    )
+    .add_local_file(
+        Path(__file__).parent / "scripts" / "build_chamber_map.R",
+        "/app/build_chamber_map.R",
     )
 )
 
@@ -231,23 +244,17 @@ def run_alarm_ensemble_on_modal(run_name: str, params: dict) -> dict:
     map_rds_path = params.get("map_rds_path", "/data/alarm/GA_cd_2020_map.rds")
 
     if not os.path.exists(map_rds_path):
-        _UPLOAD_HINTS = {
-            "/data/alarm/GA_cd_2020_map.rds": (
-                "modal volume put fdga-chain-data \\\n"
-                "    fdensemble/dataverse_files/GA_cd_2020/GA_cd_2020_map.rds \\\n"
-                "    /alarm/GA_cd_2020_map.rds"
-            ),
-            "/data/maps/GA_ss_2020_map.rds": (
-                "Rscript fdp/scripts/build_senate_map.R  # build locally first\n"
-                "modal volume put fdga-chain-data \\\n"
-                "    fdensemble/dataverse_files/GA_ss_2020/GA_ss_2020_map.rds \\\n"
-                "    /maps/GA_ss_2020_map.rds"
-            ),
+        # Determine chamber from path for a helpful hint
+        _CHAMBER_HINT = {
+            "/data/alarm/GA_cd_2020_map.rds": "congress",
+            "/data/maps/GA_ss_2020_map.rds":  "senate",
+            "/data/maps/GA_sh_2020_map.rds":  "house",
         }
-        hint = _UPLOAD_HINTS.get(map_rds_path, f"upload {map_rds_path} to the volume")
+        chamber_hint = _CHAMBER_HINT.get(map_rds_path, "senate")
         raise FileNotFoundError(
             f"Map RDS not found at {map_rds_path}.\n"
-            f"Upload it first:\n  {hint}"
+            f"Build it first (no local R install needed):\n"
+            f"  modal run modal_alarm_app.py::build_map --chamber {chamber_hint}"
         )
 
     print(f"[ALARM orchestrator] run_name={run_name}")
@@ -355,6 +362,159 @@ cat(paste(paste(geoids, dists, sep=","), collapse="\\n"), "\\n")
         "plans_file":      final_path,
         "size_mb":         round(size_mb, 2),
     }
+
+
+# ---------------------------------------------------------------------------
+# Map builder — runs build_chamber_map.R inside the cached alarm_image
+# ---------------------------------------------------------------------------
+
+# Chamber defaults: (n_districts, district_col, pop_tol, shp_subdir, shp_stem)
+_CHAMBER_DEFAULTS = {
+    "congress": (14,  "cd_2020", 0.01, "congress", "Congress-2023 shape"),
+    "senate":   (56,  "SDIST",   0.05, "senate",   "Senate-2023 shape file"),
+    "house":    (180, "HDIST",   0.05, "house",     "House-2023 shape"),
+}
+
+@app.function(
+    image   = alarm_image,
+    volumes = {"/data": data_volume},
+    cpu     = 4,
+    memory  = 8192,
+    timeout = 3600,          # 1 h should be plenty for any chamber
+)
+def build_chamber_map_rds(
+    chamber:      str,
+    n_districts:  int,
+    district_col: str,
+    pop_tol:      float,
+    shp_subdir:   str,   # subdirectory under /data/raw/shapefiles/
+    shp_stem:     str,   # filename stem (no extension) of the .shp file
+) -> str:
+    """
+    Build a redist_map RDS for the given chamber inside Modal.
+
+    Reads inputs from the persistent volume (/data/raw/), writes output to
+    /data/maps/GA_{chamber_short}_2020_map.rds, and returns the output path.
+
+    Call via the build_map local entrypoint — don't invoke directly.
+    """
+    import subprocess, os
+
+    vtd_zip      = "/data/raw/ga_pl2020_vtd.zip"
+    district_shp = f"/data/raw/shapefiles/{shp_subdir}/{shp_stem}.shp"
+    short        = {"congress": "cd", "senate": "ss", "house": "sh"}.get(chamber, chamber[:2])
+    out_rds      = f"/data/maps/GA_{short}_2020_map.rds"
+
+    for path in [vtd_zip, district_shp]:
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                f"Required input not found on volume: {path}\n"
+                f"Upload it first:\n"
+                f"  modal run modal_alarm_app.py::build_map --chamber {chamber} --upload-only"
+            )
+
+    print(f"[build_chamber_map] chamber={chamber}  n_districts={n_districts}")
+    print(f"  vtd_zip      = {vtd_zip}")
+    print(f"  district_shp = {district_shp}")
+    print(f"  out_rds      = {out_rds}")
+
+    result = subprocess.run(
+        [
+            "Rscript", "--vanilla", "/app/build_chamber_map.R",
+            vtd_zip, district_shp, out_rds,
+            str(n_districts), district_col, str(pop_tol),
+        ],
+        capture_output=False,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"build_chamber_map.R failed (exit {result.returncode})")
+
+    data_volume.commit()
+    size_mb = os.path.getsize(out_rds) / 1_048_576
+    print(f"[build_chamber_map] Done → {out_rds}  ({size_mb:.1f} MB)")
+    return out_rds
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint — upload raw inputs once, then build any chamber's RDS
+#
+# Usage:
+#   # Senate (first time — uploads shapefiles + VTD zip then builds):
+#   modal run modal_alarm_app.py::build_map --chamber senate
+#
+#   # Skip upload if files already on volume:
+#   modal run modal_alarm_app.py::build_map --chamber senate --no-upload
+#
+#   # Upload only (no build):
+#   modal run modal_alarm_app.py::build_map --chamber senate --upload-only
+#
+#   # Congress (for when the map needs to be rebuilt):
+#   modal run modal_alarm_app.py::build_map --chamber congress
+# ---------------------------------------------------------------------------
+
+@app.local_entrypoint()
+def build_map(
+    chamber:     str  = "senate",
+    upload:      bool = True,    # upload raw inputs to volume
+    upload_only: bool = False,   # upload but skip build (useful for pre-staging)
+) -> None:
+    """
+    Upload raw district shapefiles to the Modal volume, then build the
+    redist_map RDS for the given chamber using the cached alarm_image.
+
+    The R packages (sf, redist) are already baked into the alarm_image —
+    no local R install required.  After the first image build, subsequent
+    runs reuse the cached image instantly.
+    """
+    if chamber not in _CHAMBER_DEFAULTS:
+        raise ValueError(f"Unknown chamber '{chamber}'. Choose from: {list(_CHAMBER_DEFAULTS)}")
+
+    n_districts, district_col, pop_tol, shp_subdir, shp_stem = _CHAMBER_DEFAULTS[chamber]
+
+    repo_root = Path(__file__).parent.parent  # fgdp/
+    raw_dir   = Path(__file__).parent / "data" / "raw"
+
+    if upload:
+        vtd_zip  = repo_root / "fdensemble" / "input_data" / "ga_pl2020_vtd.zip"
+        shp_exts = [".shp", ".dbf", ".prj", ".shx"]
+        shp_files = [(raw_dir / f"{shp_stem}{ext}") for ext in shp_exts]
+
+        missing = [p for p in [vtd_zip] + shp_files if not p.exists()]
+        if missing:
+            raise FileNotFoundError(
+                "Local source files not found:\n" +
+                "\n".join(f"  {p}" for p in missing)
+            )
+
+        print(f"Uploading raw inputs for '{chamber}' to Modal volume…")
+        with data_volume.batch_upload(force=True) as batch:
+            batch.put_file(str(vtd_zip), "/raw/ga_pl2020_vtd.zip")
+            for shp_path in shp_files:
+                remote = f"/raw/shapefiles/{shp_subdir}/{shp_path.name}"
+                batch.put_file(str(shp_path), remote)
+                print(f"  ✓ {shp_path.name} → {remote}")
+        print("Upload complete.")
+
+    if upload_only:
+        print("--upload-only: skipping map build.")
+        return
+
+    print(f"\nBuilding redist_map RDS for '{chamber}' on Modal…")
+    out_rds = build_chamber_map_rds.remote(
+        chamber      = chamber,
+        n_districts  = n_districts,
+        district_col = district_col,
+        pop_tol      = pop_tol,
+        shp_subdir   = shp_subdir,
+        shp_stem     = shp_stem,
+    )
+    print(f"\n✓ RDS built on Modal volume: {out_rds}")
+    print(f"  Ready to run ensemble:")
+    print(f"    modal run modal_alarm_app.py::run_alarm_smc \\")
+    print(f"        --run-name fdga_baseline_benchmarks_2601_{chamber}_alarm \\")
+    if chamber != "senate":
+        print(f"        --chamber {chamber} ...")
 
 
 # ---------------------------------------------------------------------------
