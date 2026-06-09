@@ -113,6 +113,8 @@ alarm_image = (
         "R -e \"install.packages('arrow',    repos='https://cloud.r-project.org', dependencies=TRUE)\"",
         "R -e \"install.packages('jsonlite', repos='https://cloud.r-project.org', dependencies=TRUE)\"",
     )
+    # Python packages for writing Parquet output from the ensemble orchestrator
+    .pip_install("pyarrow", "pandas")
     # Bake R scripts into the image — rebuilt only when file content changes
     .add_local_file(
         Path(__file__).parent / "scripts" / "run_alarm_ensemble.R",
