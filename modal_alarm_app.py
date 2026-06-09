@@ -476,7 +476,8 @@ def build_map(
     raw_dir   = Path(__file__).parent / "data" / "raw"
 
     if upload:
-        vtd_zip  = repo_root / "fdensemble" / "input_data" / "ga_pl2020_vtd.zip"
+        # VTD zip lives in fdp/data/raw/boundaries/ (the FDP canonical data location)
+        vtd_zip  = repo_root / "fdp" / "data" / "raw" / "boundaries" / "ga_pl2020_vtd.zip"
         shp_exts = [".shp", ".dbf", ".prj", ".shx"]
         shp_files = [(raw_dir / f"{shp_stem}{ext}") for ext in shp_exts]
 
