@@ -54,13 +54,14 @@ with redist + arrow + jsonlite installed on top.
     apt packages: r-base, r-base-dev, GDAL/GEOS/PROJ/udunits2 dev libs
 
   R packages installed at image build time:
-    sf        — spatial features (GDAL/GEOS/PROJ binding)
-    redist    — ALARM SMC + ReCom sampler (Harvard/MGGG)
-    arrow     — Parquet I/O
-    jsonlite  — JSON serialization
+    sf          — spatial features (GDAL/GEOS/PROJ binding)
+    redist      — ALARM SMC + ReCom sampler (Harvard/MGGG)
+    jsonlite    — JSON serialization
+    rmapshaper  — geometry simplification (ms_simplify keep=0.05)
+    geomander   — Census BAF fetch for municipality-aware pseudo_county
 
-  Build time: ~20-30 min on first deploy (redist bundles + compiles GEOS).
-  After first build the image is cached by Modal.
+  No arrow R package — chains write gzip CSV; Python (pyarrow/pandas) converts.
+  Build time: ~5-8 min (no DuckDB compilation). After first build, cached.
 
   Why not rocker/geospatial? Modal requires a detectable Python installation
   in the image. rocker/* images have no Python, causing a deploy-time error.
@@ -85,6 +86,18 @@ data_volume = modal.Volume.from_name("fdga-chain-data", create_if_missing=True)
 # R image — rocker/geospatial + redist + arrow
 # ---------------------------------------------------------------------------
 
+# R package repos — RSPM first for pre-built binaries, CRAN fallback.
+# Ncpus=4 enables parallel make during compilation (cuts time ~3x on multi-core builders).
+_R_SETUP = (
+    "options("
+    "repos=c("
+    "RSPM='https://packagemanager.posit.co/cran/__linux__/bookworm/latest',"
+    "CRAN='https://cloud.r-project.org'"
+    "),"
+    "Ncpus=4L"
+    ")"
+)
+
 alarm_image = (
     # debian_slim gives Modal a detectable Python — rocker/* images have no Python.
     modal.Image.debian_slim(python_version="3.12")
@@ -102,16 +115,41 @@ alarm_image = (
         "libssl-dev",
         "libxml2-dev",
         "libfontconfig1-dev",
+        "libuv1-dev",         # required by R 'fs' package (geomander dependency)
         "cmake",
         "make",
         "g++",
     )
+    # Split into separate .run_commands() steps so Modal caches each layer
+    # independently — each step gets its own timeout window (~30 min).
+    #
+    # Step 1: libgeos R package (bundles + compiles GEOS C++ — the slowest step).
     .run_commands(
-        # Install sf first so redist picks up the system GEOS/GDAL
-        "R -e \"install.packages('sf',       repos='https://cloud.r-project.org', dependencies=TRUE)\"",
-        "R -e \"install.packages('redist',   repos='https://cloud.r-project.org', dependencies=TRUE)\"",
-        "R -e \"install.packages('arrow',    repos='https://cloud.r-project.org', dependencies=TRUE)\"",
-        "R -e \"install.packages('jsonlite', repos='https://cloud.r-project.org', dependencies=TRUE)\"",
+        "R -e \""
+        + _R_SETUP + ";"
+        "install.packages('libgeos')"
+        "\"",
+    )
+    # Step 2: sf spatial stack (uses system libgeos-dev + cached libgeos R pkg).
+    .run_commands(
+        "R -e \""
+        + _R_SETUP + ";"
+        "install.packages(c('sf','lwgeom'), dependencies=TRUE)"
+        "\"",
+    )
+    # Step 3: redist (ALARM SMC sampler — C++ compilation, ~5-10 min).
+    .run_commands(
+        "R -e \""
+        + _R_SETUP + ";"
+        "install.packages('redist', dependencies=TRUE)"
+        "\"",
+    )
+    # Step 4: remaining R packages (small, fast).
+    .run_commands(
+        "R -e \""
+        + _R_SETUP + ";"
+        "install.packages(c('jsonlite','rmapshaper','geomander'), dependencies=TRUE)"
+        "\"",
     )
     # Python packages for writing Parquet output from the ensemble orchestrator
     .pip_install("pyarrow", "pandas")
@@ -141,7 +179,7 @@ app = modal.App("fdga-alarm")
     volumes     = {"/data": data_volume},
     cpu         = 4,
     memory      = 16384,         # 16 GB — redist SMC can be memory-intensive
-    timeout     = 3600 * 4,      # 4-hour limit per chain
+    timeout     = 3600 * 8,      # 8-hour limit per chain (house 180D hard splits)
     retries     = 0,             # no automatic retry; orchestrator handles failures
 )
 def run_alarm_chain_modal(
@@ -166,7 +204,8 @@ def run_alarm_chain_modal(
 
     r_script   = "/app/run_alarm_ensemble.R"
     output_dir = "/data/ensemble"
-    output_path = f"{output_dir}/{run_name}_chain{chain_idx}_plans.parquet"
+    # R writes .csv.gz (no arrow needed); Python converts to parquet in orchestrator
+    output_path = f"{output_dir}/{run_name}_chain{chain_idx}_plans.csv.gz"
 
     import os
     os.makedirs(output_dir, exist_ok=True)
@@ -227,6 +266,7 @@ def run_alarm_ensemble_on_modal(run_name: str, params: dict) -> dict:
     import os
     import time
 
+    import pandas as pd
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -317,16 +357,22 @@ cat(paste(paste(geoids, dists, sep=","), collapse="\\n"), "\\n")
     # Reload volume so this container sees files committed by the chain containers
     data_volume.reload()
 
+    # Schema for all chain tables must match enacted_table exactly.
+    _schema = enacted_table.schema
+
     tables = [enacted_table]
     for cr in chain_results:
-        tables.append(pq.read_table(cr["output_path"]))
+        # Chains write .csv.gz (no arrow in R); convert to arrow table here
+        df_chain = pd.read_csv(cr["output_path"], compression="gzip",
+                               dtype={"draw": "int32", "district": "int32"})
+        tables.append(pa.Table.from_pandas(df_chain, preserve_index=False).cast(_schema))
 
     final_table = pa.concat_tables(tables)
     final_path  = f"/data/ensemble/{run_name}_plans.parquet"
 
     pq.write_table(final_table, final_path, compression="snappy")
 
-    # Clean up per-chain temp files
+    # Clean up per-chain temp csv.gz files
     for cr in chain_results:
         try:
             os.unlink(cr["output_path"])
@@ -376,8 +422,8 @@ cat(paste(paste(geoids, dists, sep=","), collapse="\\n"), "\\n")
 # Chamber defaults: (n_districts, district_col, pop_tol, shp_subdir, shp_stem)
 _CHAMBER_DEFAULTS = {
     "congress": (14,  "cd_2020", 0.01, "congress", "Congress-2023 shape"),
-    "senate":   (56,  "SDIST",   0.05, "senate",   "Senate-2023 shape file"),
-    "house":    (180, "HDIST",   0.05, "house",     "House-2023 shape"),
+    "senate":   (56,  "SDIST",   0.01, "senate",   "Senate-2023 shape file"),
+    "house":    (180, "HDIST",   0.01, "house",     "House-2023 shape"),
 }
 
 @app.function(

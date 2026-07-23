@@ -71,8 +71,10 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -192,8 +194,15 @@ def run_chain_local(
     counties_col: str,
 ) -> dict:
     """Run one SMC chain locally via Rscript.  Returns result summary dict."""
+    import os
     if not ALARM_R_SCRIPT.exists():
         raise FileNotFoundError(f"R script not found: {ALARM_R_SCRIPT}")
+
+    # --vanilla skips .Renviron so R_LIBS_USER is lost; pass it explicitly
+    env = os.environ.copy()
+    r_libs_user = str(Path.home() / "R" / "library")
+    existing = env.get("R_LIBS_USER", "")
+    env["R_LIBS_USER"] = f"{r_libs_user}:{existing}" if existing else r_libs_user
 
     cmd = [
         "Rscript", "--vanilla", str(ALARM_R_SCRIPT),
@@ -213,7 +222,7 @@ def run_chain_local(
 
     print(f"\n[chain {chain_idx}] Starting Rscript…")
     t0 = time.time()
-    result = subprocess.run(cmd, capture_output=False, text=True)
+    result = subprocess.run(cmd, capture_output=False, text=True, env=env)
     elapsed = time.time() - t0
 
     if result.returncode != 0:
@@ -322,6 +331,8 @@ def main() -> None:
                         help="Print resolved config and exit without running")
     parser.add_argument("--no-enacted",   action="store_true",
                         help="Skip prepending the enacted plan as draw=0")
+    parser.add_argument("--parallel",     type=int, default=1, metavar="N",
+                        help="Run N chains concurrently (default: 1 = sequential)")
 
     args = parser.parse_args()
 
@@ -400,10 +411,13 @@ def main() -> None:
     print(f"  compactness: {compactness}")
     print(f"  seed      : {seed}")
 
-    for chain_i in range(1, n_chains + 1):
-        draw_offset = (chain_i - 1) * nsims   # chain 1 → 0, chain 2 → nsims, …
-        out_path = out_dir / f"{run_name}_chain{chain_i}_plans.parquet"
+    # R writes .csv.gz (no arrow dependency); we convert to arrow here
+    chain_csvgz: list[Path] = []
+    parallel_workers = max(1, args.parallel)
 
+    def _run_chain_task(chain_i: int) -> dict:
+        draw_offset = (chain_i - 1) * nsims
+        out_path = out_dir / f"{run_name}_chain{chain_i}_plans.csv.gz"
         run_chain_local(
             map_rds      = map_rds,
             output_path  = out_path,
@@ -418,19 +432,43 @@ def main() -> None:
             n_districts  = n_districts,
             counties_col = counties_col,
         )
-        chain_parquets.append(out_path)
+        return {"chain_idx": chain_i, "out_path": out_path}
+
+    if parallel_workers > 1:
+        print(f"\nRunning {n_chains} chains with {parallel_workers} concurrent workers…")
+        results = [None] * n_chains
+        with ThreadPoolExecutor(max_workers=parallel_workers) as pool:
+            futures = {pool.submit(_run_chain_task, i): i for i in range(1, n_chains + 1)}
+            for fut in as_completed(futures):
+                r = fut.result()
+                results[r["chain_idx"] - 1] = r
+    else:
+        results = [_run_chain_task(i) for i in range(1, n_chains + 1)]
+
+    chain_csvgz = [r["out_path"] for r in results]
 
     # ── Concatenate chains + prepend enacted ──────────────────────────────────
-    print(f"\nConcatenating {n_chains} chain parquet(s)…")
+    print(f"\nConcatenating {n_chains} chain csv.gz file(s)…")
     tables: list[pa.Table] = []
 
     if not args.no_enacted:
         print(f"  Extracting enacted plan from {map_rds.name} (col={district_col})…")
         geoids, enacted_districts = _extract_enacted_plan(map_rds, district_col)
-        tables.append(_build_enacted_rows(geoids, enacted_districts, run_name, chamber))
+        enacted_tbl = _build_enacted_rows(geoids, enacted_districts, run_name, chamber)
+        tables.append(enacted_tbl)
+    else:
+        enacted_tbl = None
 
-    for p in chain_parquets:
-        tables.append(pq.read_table(str(p)))
+    _schema = tables[0].schema if tables else None
+    for p in chain_csvgz:
+        df = pd.read_csv(str(p), compression="gzip",
+                         dtype={"draw": "int32", "district": "int32"})
+        tbl = pa.Table.from_pandas(df, preserve_index=False)
+        if _schema is not None:
+            tbl = tbl.cast(_schema)
+        elif enacted_tbl is None:
+            _schema = tbl.schema
+        tables.append(tbl)
 
     final_table = pa.concat_tables(tables)
     final_path  = out_dir / f"{run_name}_plans.parquet"
@@ -440,8 +478,8 @@ def main() -> None:
     n_draws = final_table.column("draw").unique().to_pylist().__len__()
     runtime = time.time() - t_start
 
-    # Clean up per-chain temp files
-    for p in chain_parquets:
+    # Clean up per-chain temp csv.gz files
+    for p in chain_csvgz:
         p.unlink(missing_ok=True)
 
     # Write meta JSON

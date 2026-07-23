@@ -26,7 +26,6 @@
 
 suppressPackageStartupMessages({
   library(redist)
-  library(arrow)
 })
 
 `%||%` <- function(x, y) if (!is.null(x) && length(x) > 0) x else y
@@ -89,6 +88,7 @@ plans <- redist_smc(
   nsims       = nsims,
   counties    = counties_vec,
   compactness = compactness,
+  pop_temper  = 0.01,   # matches ALARM reference GA_cd_2020 03_sim script
   verbose     = TRUE
 )
 
@@ -126,16 +126,18 @@ df <- data.frame(
   stringsAsFactors = FALSE
 )
 
-# ── Write parquet ──────────────────────────────────────────────────────────────
+# ── Write gzip CSV (arrow-free; Python orchestrator reads with pandas) ────────
 out_dir <- dirname(output_path)
 if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
 
-cat(sprintf("[ALARM] Writing parquet: %s (%d rows)\n", output_path, nrow(df)))
-arrow::write_parquet(df, output_path, compression = "snappy")
+# output_path is .csv.gz (passed from Python; no arrow needed)
+cat(sprintf("[ALARM] Writing csv.gz: %s (%d rows)\n", output_path, nrow(df)))
+con <- gzfile(output_path, "w")
+write.csv(df, con, row.names = FALSE)
+close(con)
 
 size_mb <- file.info(output_path)$size / 1048576
 cat(sprintf("[ALARM] Done. %.1f MB, %.1f sec total.\n", size_mb, t_elapsed))
 
-# Print summary for Python parent process to parse
 cat(sprintf("[ALARM_RESULT] chain=%d actual_nsims=%d size_mb=%.2f\n",
             chain_idx, actual_nsims, size_mb))
